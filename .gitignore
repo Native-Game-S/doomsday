@@ -1,0 +1,13 @@
+/target/
+**/target/
+*.exe
+*.pdb
+*.dll
+*.lib
+*.exp
+*.zip
+*.sha256
+*.log
+*.dmp
+.DS_Store
+Thumbs.db

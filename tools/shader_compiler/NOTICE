@@ -1,0 +1,44 @@
+NOTICE — shader_compiler (GNU General Public License v3.0)
+============================================================
+
+`shader_compiler.exe` and the source tree under `tools/shader_compiler/`
+(including `tools/shader_compiler/src/main.rs` and `tools/shader_compiler/gfx10_dxil/`)
+are licensed under the GNU General Public License, Version 3.0 (GPL-3.0).
+The complete text of the license is provided in `LICENSE` (distributed alongside
+`tools/shader_compiler.exe` as `tools/shader_compiler_LICENSE_GPLv3.txt`).
+
+Upstream Attribution
+--------------------
+`tools/shader_compiler/gfx10_dxil/` is derived from the `victory-shader` crate
+of the VIctory / larp project (licensed under GNU GPL v3.0):
+- Upstream: VIctory / larp (`crates/victory-shader`)
+- License: GNU General Public License v3.0 (GPL-3.0-only / GPL-3.0-or-later)
+
+Summary of Prominent Modifications (per GPL-3.0 §5(a))
+------------------------------------------------------
+- Offline batch CLI driver (`tools/shader_compiler/src/main.rs`) producing
+  standalone SM 6.6 PC DXIL packages (`G6DX`) validated offline by `dxil.dll`.
+- Target Wave32 / Wave64 compilation switches (`--host-max-wave`), SMH hair
+  and weather/trailmap deterministic time-step shader passes, 1D compute
+  dispatch folding (`--fold-1d-x4`), and ExecuteIndirect producer folding rules.
+- Removal of unused Vulkan SPIR-V backend (`src/spirv/`).
+
+Process-Isolation Boundary
+--------------------------
+`tools/shader_compiler.exe` is an independent standalone offline CLI executable
+invoked solely as a separate OS process during offline installation/preparation
+via command-line arguments and standard filesystem outputs. No other binary in
+the distribution (`doomsday启动器.exe`, `assets/doomsday_native.dll`,
+`assets/doomsday_platform.dll`, `tools/pe_relinker.exe`, `tools/rpf9_cooker.exe`,
+`tools/bink_cooker.exe`, `tools/pso_prewarm.exe`, `tools/adapter_probe.exe`,
+`tools/xm_c.dll`, or `tools/dxil.dll`) links against `gfx10_dxil` or contains
+GPL-licensed code.
+
+Corresponding Source Availability (per GPL-3.0 §6)
+--------------------------------------------------
+Complete Corresponding Source for `tools/shader_compiler.exe` (the entire
+`tools/shader_compiler/` directory plus build instructions and exact release
+commit/tag metadata) is maintained and published under GNU GPL v3.0 matching
+each distributed binary version. For source archive requests matching a
+distributed `version.txt` revision, see the release repository / accompanying
+source distribution package.

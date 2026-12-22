@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "tools/shader_compiler",
+    "tools/shader_compiler/gfx10_dxil",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1

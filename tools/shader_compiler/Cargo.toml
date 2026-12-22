@@ -1,0 +1,13 @@
+[package]
+name = "shader_compiler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+gfx10_dxil = { path = "gfx10_dxil" }
+memchr = "2.8"
+rustc-hash = "2.1"
+zlib-rs = "0.6"

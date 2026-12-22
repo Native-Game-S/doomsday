@@ -1,0 +1,161 @@
+THIRD-PARTY SOFTWARE NOTICES AND LICENSES
+=========================================
+
+This distribution contains proprietary closed-source components (runtime DLLs,
+launcher, and offline preparation tools), permissively licensed third-party
+components, Microsoft Windows SDK redistributable components, and ONE
+separately isolated GNU GPL v3.0 standalone CLI executable
+(`tools/shader_compiler.exe`).
+
+==============================================================================
+PART A — STANDALONE GPL-3.0 EXTERNAL CLI TOOL (`tools/shader_compiler.exe`)
+==============================================================================
+
+`tools/shader_compiler.exe` is an independent standalone command-line program
+licensed under the GNU General Public License, Version 3.0 (GPL-3.0). It is
+invoked strictly as a separate OS process during offline shader compilation and
+is NOT linked into any other binary in this package.
+- Full GPL-3.0 license text: `tools/shader_compiler/LICENSE`
+  (in binary packages: `tools/shader_compiler_LICENSE_GPLv3.txt`)
+- Attribution, modifications & corresponding source notice:
+  `tools/shader_compiler/NOTICE`
+  (in binary packages: `tools/shader_compiler_NOTICE.txt`)
+
+==============================================================================
+PART B — MICROSOFT WINDOWS SDK REDISTRIBUTABLE (`tools/dxil.dll`)
+==============================================================================
+
+`tools/dxil.dll` is an unmodified redistributable component of the Microsoft
+Windows SDK (`Redist\D3D\x64\dxil.dll`, Copyright (c) Microsoft Corporation),
+used strictly for offline DXIL container validation and signing, redistributed
+unmodified pursuant to the Microsoft Windows SDK Distributable Code license
+terms.
+
+==============================================================================
+PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
+==============================================================================
+
+1. AMD Mesa addrlib (src/amd/addrlib) — MIT License
+   Used in: `assets/doomsday_native.dll` (`tex_layout`) and `tools/rpf9_cooker.exe` (`addrlib`)
+   Source: https://gitlab.freedesktop.org/mesa/mesa (src/amd/addrlib)
+
+   Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+2. bcpack-rs (Ahmet Dedeler) — MIT OR Apache-2.0 (used under MIT)
+   Used in: `tools/rpf9_cooker.exe` (`bcpack`)
+   Source: https://github.com/Ahmet-Dedeler/bcpack-rs
+
+   Copyright (c) 2026 Ahmet Dedeler
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+3. Microsoft silicon-rans — MIT License
+   Used in: `tools/rpf9_cooker.exe` (`bcpack` rANS tables & per-lane decoder)
+   Source: https://github.com/microsoft/silicon-rans (commit 2f6827d)
+
+   Copyright (c) Microsoft Corporation.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+4. gta6x (HolyRoses) — MIT License
+   Used in: `tools/rpf9_cooker.exe` (`bcpack/bc6h`)
+   Source: https://github.com/HolyRoses/gta6-explorer
+
+   Copyright (c) 2026 HolyRoses
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+5. bcdec (Sergii "iOrange" Kudlai) — MIT OR Unlicense (used under MIT)
+   Used in: `tools/rpf9_cooker.exe` (`bcpack/bc6h_layout`)
+   Source: https://github.com/iOrange/bcdec
+
+   Copyright (c) 2022 Sergii Kudlai
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+6. Rust Crate Dependencies
+   All third-party Rust crates compiled into the distributed binaries use
+   permissive licenses only (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
+   Zlib, ISC, Unicode-3.0, CC0-1.0, BSL-1.0). Zero copyleft crates are linked.
