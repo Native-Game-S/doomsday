@@ -1906,6 +1906,29 @@ impl Module {
                         }
                     }
                 }
+                // On Wave32, `1 << WaveGetLaneIndex()` has bit `lane in 0..31` set and
+                // is always nonzero; folding it removes dead lane_pairs guards when an
+                // EXEC half simplifies to `-1` via phi/constant propagation.
+                if crate::emit::lower::host_max_wave() == 32
+                    && matches!(p, pred::EQ | pred::NE)
+                {
+                    let non_zero_side = if self.int_k(b).is_some_and(|k| k.1 == 0) {
+                        Some(a)
+                    } else if self.int_k(a).is_some_and(|k| k.1 == 0) {
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    if let Some(V::Inst(shl_i)) = non_zero_side
+                        && let Op::Bin(Bin::Shl, one, V::Inst(lane_i)) =
+                            self.insts[shl_i as usize].op
+                        && self.int_k(one) == Some((32, 1))
+                        && let Op::Call(f, _) = self.insts[lane_i as usize].op
+                        && self.funcs[f as usize].name == "dx.op.waveGetLaneIndex"
+                    {
+                        return Some(self.bool(p == pred::NE));
+                    }
+                }
                 None
             }
             Op::Select(c, mut t, mut f) => {

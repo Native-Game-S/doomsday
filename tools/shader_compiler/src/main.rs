@@ -190,6 +190,10 @@ struct Cli {
     /// Write a per-shader static regression manifest (hash, sizes, census counts).
     #[arg(long)]
     manifest_out: Option<PathBuf>,
+
+    /// Offline wave32 static safety audit output TSV (skips writing pack).
+    #[arg(long)]
+    audit_wave32: Option<PathBuf>,
 }
 
 struct RawShader {
@@ -444,6 +448,9 @@ fn main() -> Result<()> {
         println!("Filtered to {} shader(s) matching --only-keys/--only-keys-file ({} requested)", shaders.len(), want.len());
     }
     shaders.sort_by_key(|s| s.key);
+    if let Some(ref audit_path) = cli.audit_wave32 {
+        return run_wave32_audit(&shaders, cli.threads, audit_path);
+    }
     if let Some(dir) = std::env::var_os("GTA6_SHADER_ISA_DIR") {
         use std::fmt::Write as _;
         let dir = PathBuf::from(dir);
@@ -883,5 +890,150 @@ fn main() -> Result<()> {
         all_compiled.len()
     );
 
+    Ok(())
+}
+
+fn run_wave32_audit(shaders: &[RawShader], threads: usize, out_path: &Path) -> Result<()> {
+    use gfx10_dxil::emit::wave32_audit::{Wave32Audit, audit_container};
+    use std::collections::BTreeMap;
+
+    let t0 = Instant::now();
+    // Filter to CS shaders first? No, check stage from container so we audit ALL 2,682 CS
+    // and verify non-CS count too.
+    let next_idx = AtomicUsize::new(0);
+    let results: Vec<Vec<(String, String, Result<Wave32Audit, String>)>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..threads.max(1) {
+            let next_ref = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= shaders.len() {
+                        break;
+                    }
+                    let sh = &shaders[i];
+                    // Quick check: only audit compute shaders (non-CS don't emit WaveSize/group barriers)
+                    let is_cs = gfx10_dxil::Container::parse(&sh.dxbc)
+                        .ok()
+                        .and_then(|c| c.part(gfx10_dxil::FourCC::DXIL).map(|p| p.data.to_vec()))
+                        .and_then(|dx| gfx10_dxil::native_programs(&dx).ok())
+                        .is_some_and(|ps| ps.iter().any(|p| p.stage == HwStage::Cs));
+                    if !is_cs {
+                        continue;
+                    }
+                    let key_hex: String = sh.key.iter().map(|b| format!("{b:02x}")).collect();
+                    let r = audit_container(&sh.dxbc).map_err(|e| format!("{e}"));
+                    local.push((key_hex, sh.name.clone(), r));
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut rows: Vec<(String, String, Result<Wave32Audit, String>)> =
+        results.into_iter().flatten().collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::new(File::create(out_path)?);
+    writeln!(
+        w,
+        "key\tname\tconsole_w64\tconsole_threads\tconsole_group\tconsole_lds\tlowered_threads\tlowered_wave\tlowered_lds\tpath\tconsole_lanes\tcrosses\ts_barrier\tlds_rw\trayquery\tsync_barriers\tfence_barriers\trisk_tags\trisk_details"
+    )?;
+
+    let mut path_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut err_cnt = 0usize;
+    let mut w64_cs = 0usize;
+    let mut risk_total = 0usize;
+    let mut risk_a1 = 0usize;
+    let mut risk_a2 = 0usize;
+    let mut risk_a3 = 0usize;
+    let mut risk_b = 0usize;
+    let mut risk_c = 0usize;
+
+    for (key, name, r) in &rows {
+        match r {
+            Ok(a) => {
+                if a.console_wave64 {
+                    w64_cs += 1;
+                }
+                *path_counts.entry(a.path.clone()).or_default() += 1;
+                if a.has_any_risk() {
+                    risk_total += 1;
+                }
+                if !a.risk_a1_barriers.is_empty() {
+                    risk_a1 += 1;
+                }
+                if !a.risk_a2_loops.is_empty() {
+                    risk_a2 += 1;
+                }
+                if a.risk_a3_idle_lds_reads > 0 {
+                    risk_a3 += 1;
+                }
+                if !a.risk_b_spins.is_empty() {
+                    risk_b += 1;
+                }
+                if !a.risk_c_width_loops.is_empty() {
+                    risk_c += 1;
+                }
+                writeln!(
+                    w,
+                    "{}\t{}\t{}\t{}x{}x{}\t{}\t{}\t{}x{}x{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    key,
+                    name,
+                    u8::from(a.console_wave64),
+                    a.console_threads[0],
+                    a.console_threads[1],
+                    a.console_threads[2],
+                    a.console_group,
+                    a.console_lds_dwords,
+                    a.lowered_threads[0],
+                    a.lowered_threads[1],
+                    a.lowered_threads[2],
+                    a.lowered_wave_size.map_or("-".to_string(), |v| v.to_string()),
+                    a.lowered_lds_dwords,
+                    a.path,
+                    u8::from(a.console_lanes),
+                    u8::from(a.crosses_halves),
+                    u8::from(a.console_has_s_barrier),
+                    u8::from(a.console_has_lds_rw),
+                    u8::from(a.console_has_rayquery),
+                    a.sync_barriers,
+                    a.fence_barriers,
+                    a.risk_tags(),
+                    a.risk_details(),
+                )?;
+            }
+            Err(e) => {
+                err_cnt += 1;
+                writeln!(w, "{key}\t{name}\tERR\t\t\t\t\t\t\tERR\t\t\t\t\t\t\t\tERR\t{e}")?;
+            }
+        }
+    }
+    w.flush()?;
+
+    println!(
+        "\n=== WAVE32 AUDIT COMPLETE in {:.2}s ===",
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  CS audited: {} (console wave64: {}, errors: {})",
+        rows.len(),
+        w64_cs,
+        err_cnt
+    );
+    println!(
+        "  RISKS: total_risky_shaders={} | A1_non_group_uniform_barrier={} | A2_unsafe_loop_or_multiwave_exch={} | A3_idle_lds_reads={} | B_spin_wait={} | C_width_changed_loop={}",
+        risk_total, risk_a1, risk_a2, risk_a3, risk_b, risk_c
+    );
+    println!("  Lowering path breakdown:");
+    for (p, c) in &path_counts {
+        println!("    {:40} {:5}", p, c);
+    }
+    println!("  Wrote TSV: {}", out_path.display());
     Ok(())
 }

@@ -655,6 +655,159 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// Strips ONLY `s_cbranch_execz` early-outs to an effect-free exit block whose
+/// fallthrough (`not_taken`) can reach an `s_barrier`.
+///
+/// On Xbox RDNA2, waves that already executed `s_endpgm` do not stall `s_barrier`;
+/// on PC D3D12 / NVIDIA, `GroupMemoryBarrierWithGroupSync` waits for EVERY thread
+/// in the thread group, so an early-out before `s_barrier` deadlocks whenever
+/// some waves exit while sibling waves enter the barrier (e.g. 16x16 tiles at
+/// 1920x1080 where `1080 % 16 != 0`). Leaving loop/skip branches intact avoids
+/// exposing empty-EXEC loops while keeping all waves converged at every barrier.
+pub(crate) fn without_early_outs_before_barrier(p: &Program) -> Option<Program> {
+    let n = p.blocks.len();
+    let is_end_chain = |start: usize| -> bool {
+        let mut cur = start;
+        for _ in 0..8 {
+            let blk = &p.blocks[cur];
+            if !blk.insts.iter().all(|i| match i.fields {
+                crate::gfx10::Fields::Sop { .. } => true,
+                crate::gfx10::Fields::Sopp { .. } => matches!(
+                    i.name(),
+                    "s_endpgm" | "s_endpgm_saved" | "s_branch" | "s_nop"
+                ) || i.name().starts_with("s_waitcnt"),
+                _ => false,
+            }) {
+                return false;
+            }
+            match blk.exit {
+                Exit::End => return true,
+                Exit::Jump(next) if next != cur => cur = next,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let mut reaches_barrier = vec![false; n];
+    let mut stack = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if blk.insts.iter().any(|i| i.name() == "s_barrier") {
+            reaches_barrier[b] = true;
+            stack.push(b);
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    while let Some(u) = stack.pop() {
+        for &pr in &p.blocks[u].preds {
+            if !reaches_barrier[pr] {
+                reaches_barrier[pr] = true;
+                stack.push(pr);
+            }
+        }
+    }
+    let loads_mask_into_exec = |blocks: &[Block], start: usize, mlo: Value, mhi: Value| -> bool {
+        let mut cur = start;
+        for _ in 0..4 {
+            for ni in &blocks[cur].insts {
+                if !matches!(
+                    ni.fields,
+                    crate::gfx10::Fields::Sop { .. }
+                        | crate::gfx10::Fields::Sopp { .. }
+                        | crate::gfx10::Fields::Smem { .. }
+                ) {
+                    return false;
+                }
+                if ni.write(Reg::S(EXEC)).is_some()
+                    && ni.reads.iter().any(|r| r.1 == mlo)
+                    && ni.reads.iter().any(|r| r.1 == mhi)
+                    && (ni.name() == "s_mov_b64" || ni.name().starts_with("s_and_"))
+                {
+                    return true;
+                }
+            }
+            match blocks[cur].exit {
+                Exit::Jump(next) if next != cur && blocks[next].preds.len() == 1 => cur = next,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for b in 0..n {
+        let Exit::Branch { taken, not_taken } = blocks[b].exit else {
+            continue;
+        };
+        let body_target: Option<usize> = blocks[b].insts.last().and_then(|last| {
+            let name = last.name();
+            let (exit_blk, body_blk, kind) = match name {
+                "s_cbranch_execz" => (taken, not_taken, 0u8),
+                "s_cbranch_execnz" => (not_taken, taken, 0u8),
+                "s_cbranch_vccz" => (taken, not_taken, 1u8),
+                "s_cbranch_vccnz" => (not_taken, taken, 1u8),
+                "s_cbranch_scc0" => (taken, not_taken, 2u8),
+                "s_cbranch_scc1" => (not_taken, taken, 2u8),
+                _ => return None,
+            };
+            if !is_end_chain(exit_blk) || !reaches_barrier[body_blk] {
+                return None;
+            }
+            match kind {
+                0 => Some(body_blk),
+                1 => {
+                    let (vlo, vhi) = (last.read(Reg::S(VCC))?, last.read(Reg::S(VCC + 1))?);
+                    loads_mask_into_exec(&blocks, body_blk, vlo, vhi).then_some(body_blk)
+                }
+                2 => {
+                    let scc = last.read(Reg::Scc)?;
+                    // Case A: `scc` came directly from an instruction that wrote `EXEC`
+                    // (`s_and_b64 exec, ...`, `s_*_saveexec_b64`, `s_*_wrexec_b64`).
+                    if blocks[b].insts.iter().any(|w| {
+                        w.write(Reg::Scc) == Some(scc) && w.write(Reg::S(EXEC)).is_some()
+                    }) {
+                        return Some(body_blk);
+                    }
+                    // Case B: `scc` came from a 64-bit mask op `w` writing `s[c:c+1]`
+                    // (`SCC = (s[c:c+1] != 0)`), and `body_blk` loads `s[c:c+1]` into
+                    // `EXEC` (`s_mov_b64 exec, s[c:c+1]` or `s_and_*exec s[c:c+1]`)
+                    // before any vector/side-effect instruction.
+                    let w = blocks[b]
+                        .insts
+                        .iter()
+                        .find(|w| w.write(Reg::Scc) == Some(scc))?;
+                    let (mlo, mhi) = match &w.fields {
+                        crate::gfx10::Fields::Sop {
+                            dst: Some(Operand::Scalar { code, dwords: 2 }),
+                            ..
+                        } if *code != crate::gfx10::NULL && w.name().ends_with("_b64") => {
+                            w.write(Reg::S(*code)).zip(w.write(Reg::S(*code + 1)))?
+                        }
+                        _ => return None,
+                    };
+                    loads_mask_into_exec(&blocks, body_blk, mlo, mhi).then_some(body_blk)
+                }
+                _ => None,
+            }
+        });
+        if let Some(body_blk) = body_target {
+            blocks[b].insts.pop();
+            blocks[b].exit = Exit::Jump(body_blk);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing

@@ -49,6 +49,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 pub(crate) struct Global {
     pub(crate) name: String,
     pub(crate) ty: Ty,
@@ -198,6 +199,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 pub(crate) struct Func {
     pub(crate) name: String,
     pub(crate) ty: Ty,
@@ -209,13 +211,14 @@ pub(crate) struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     pub(crate) pixel: bool,
     types: Vec<TypeDef>,
@@ -329,6 +332,27 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    pub(crate) fn blocks_slice(&self) -> &[Block] {
+        &self.blocks
+    }
+    pub(crate) fn insts_slice(&self) -> &[Inst] {
+        &self.insts
+    }
+    pub(crate) fn funcs_slice(&self) -> &[Func] {
+        &self.funcs
+    }
+    pub(crate) fn globals_slice(&self) -> &[Global] {
+        &self.globals
+    }
+    #[allow(dead_code)]
+    pub(crate) fn consts_slice(&self) -> &[(Ty, Const)] {
+        &self.consts
+    }
+    #[cfg(test)]
+    pub(crate) fn type_def(&self, ty: Ty) -> &TypeDef {
+        &self.types[ty.0 as usize]
     }
 
     /// The raw IEEE-754 bits of an `f32` constant; `None` for anything else.

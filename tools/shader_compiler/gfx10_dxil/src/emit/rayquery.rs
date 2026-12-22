@@ -2995,16 +2995,25 @@ impl<'a> Lower<'a> {
         let zero_f32 = self.s.m.f32(0);
 
         // 1. Evaluate `exec_on` and the 7 ray registers `[tmax, ox, oy, oz, dx, dy, dz]` at `walk_entry_blk`.
-        let exec_on = match plan.exec_entry_val {
-            Some(ev) => {
-                if let Some(&bm) = self.x.st.masks.get(&ev) {
-                    self.boolean(bm, walk_entry_blk)
-                        .map_err(|w| unsupported(offset, w))?
-                } else {
-                    self.s.m.bool(true)
-                }
+        let exec_on = if self.lane_pair.is_some() {
+            match plan.exec_entry_val {
+                Some(ev) => self
+                    .lp_value_bit(ev)
+                    .map_err(|w| unsupported(offset, w))?,
+                None => self.s.m.bool(true),
             }
-            None => self.s.m.bool(true),
+        } else {
+            match plan.exec_entry_val {
+                Some(ev) => {
+                    if let Some(&bm) = self.x.st.masks.get(&ev) {
+                        self.boolean(bm, walk_entry_blk)
+                            .map_err(|w| unsupported(offset, w))?
+                    } else {
+                        self.s.m.bool(true)
+                    }
+                }
+                None => self.s.m.bool(true),
+            }
         };
 
         let mut ray_f = [zero_f32; 7];
@@ -3210,6 +3219,9 @@ impl<'a> Lower<'a> {
 
                 self.rq_active_handle = Some(rq);
                 self.rq_forced_atoms = forced_atoms.clone();
+                let saved_lp = self.lane_pair.take();
+                let body_data_phis_start = self.data_phis.len();
+                let body_pending_masks_start = self.pending_masks.len();
 
                 for &sb in body_order {
                     self.cur = self.block[sb].expect("body block");
@@ -3267,6 +3279,18 @@ impl<'a> Lower<'a> {
                     }
                 }
 
+                if saved_lp.is_some() {
+                    let body_masks: Vec<_> = self.pending_masks.drain(body_pending_masks_start..).collect();
+                    let body_phis: Vec<_> = self.data_phis.drain(body_data_phis_start..).collect();
+                    let saved_all_masks = std::mem::replace(&mut self.pending_masks, body_masks);
+                    let saved_all_phis = std::mem::replace(&mut self.data_phis, body_phis);
+                    self.fill_phis()?;
+                    self.pending_masks = saved_all_masks;
+                    self.data_phis = saved_all_phis;
+                    self.mask_phis.clear();
+                    self.bools.clear();
+                }
+                self.lane_pair = saved_lp;
                 self.rq_forced_atoms.clear();
                 self.rq_active_handle = None;
 
@@ -3384,9 +3408,11 @@ impl<'a> Lower<'a> {
 
                 self.rq_active_handle = Some(rq);
                 self.rq_forced_atoms = forced_atoms.clone();
+                let saved_lp = self.lane_pair.take();
                 for sii in *c_ii..*j_ii {
                     self.inst(*cb, sii)?;
                 }
+                self.lane_pair = saved_lp;
                 self.rq_forced_atoms.clear();
                 self.rq_active_handle = None;
 
@@ -3694,6 +3720,10 @@ impl<'a> Lower<'a> {
         self.rq_comm_out[plan.latch_exit_pred] = Some(self.rq_comm_cur.clone());
         self.block[plan.latch_exit_pred] = Some(walk_done_blk);
         self.tail[plan.latch_exit_pred] = Some(walk_done_blk);
+        if let Some(next_blk) = self.rq_exit_override {
+            self.s.m.terminate(walk_done_blk, Term::Br(next_blk));
+            return Ok(());
+        }
         // Critical-edge split if `plan.exit` has >= 2 reachable preds, matching `Lower::exit`!
         let to_blk = self.edge(plan.latch_exit_pred, plan.exit);
         let from_for_counter = if Some(to_blk) == self.block[plan.exit] {

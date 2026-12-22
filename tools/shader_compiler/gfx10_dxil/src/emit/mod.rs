@@ -108,7 +108,10 @@ mod valu_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod wave32_equiv_tests;
 mod wave;
+pub mod wave32_audit;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -118,6 +121,7 @@ pub use bitcode::census;
 pub use ei_fold::{EiFoldRule, with_ei_fold_rule};
 pub use sampler::StaticSampler;
 pub use lower::{set_fold_1d_x4, set_host_max_wave};
+pub(crate) use lower::host_max_wave;
 pub use rect::rect_list_gs;
 pub use t2_depth_upscale::{
     T2_CS_DEPTH_UPSCALE_KEY, T2_PS_DEPTH_UPSCALE_KEY, build_t2_depth_upscale_ps,
@@ -365,6 +369,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_DISABLE_WAVE32_FIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -374,6 +383,59 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let mut _early_bar_guard: Option<wave32_audit::AttemptGuard> = None;
+    #[cfg(all(test, windows))]
+    let wave32_fix_enabled = !TEST_DISABLE_WAVE32_FIX.get();
+    #[cfg(not(all(test, windows)))]
+    let wave32_fix_enabled = true;
+    let stripped_bar = if native.stage == HwStage::Cs && lower::host_max_wave() == 32 && wave32_fix_enabled {
+        let group = match native.io {
+            crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+            _ => 0,
+        };
+        let needs_lp_orig = lower::lane_pairs::needs_lane_pairs(native, p, st, res);
+        let multi_host_wave = if needs_lp_orig { group > 64 } else { group > 32 };
+        let stripped = if multi_host_wave {
+            ir::without_early_outs_before_barrier(p).and_then(|fp| {
+                let fst = structure::structure(&fp).ok()?;
+                let fio = io::raise(&fp, native).ok()?;
+                let fres = resource::track(&fp, &native.layout, native.stage, Some(&fst)).ok()?;
+                Some((fp, fst, fio, fres))
+            })
+        } else {
+            None
+        };
+        let (p_use, st_use, io_use, res_use, tag) = match &stripped {
+            Some((fp, fst, fio, fres)) => (fp, fst, fio, fres, "no_early_bar"),
+            None => (p, st, io, res, "orig"),
+        };
+        if needs_lp_orig || lower::lane_pairs::needs_lane_pairs(native, p_use, st_use, res_use) {
+            let _g = wave32_audit::AttemptGuard::new(tag);
+            let lp_res = emit_program_lane_pairs(c, native, p_use, st_use, io_use, res_use);
+            if !matches!(lp_res, Err(ShaderError::Unsupported { .. })) {
+                return lp_res;
+            }
+            let edges = threading::constant_edges(p_use, st_use);
+            if !edges.is_empty() {
+                let pt = ir::thread_edges(p_use, &edges)?;
+                let stt = structure::structure(&pt)?;
+                let iot = io::raise(&pt, native)?;
+                let rest = resource::track(&pt, &native.layout, native.stage, Some(&stt))?;
+                return emit_program_lane_pairs(c, native, &pt, &stt, &iot, &rest);
+            }
+            return lp_res;
+        }
+        stripped
+    } else {
+        None
+    };
+    let (p, st, io, res) = match &stripped_bar {
+        Some((fp, fst, fio, fres)) => {
+            _early_bar_guard = Some(wave32_audit::AttemptGuard::new("no_early_bar"));
+            (fp, fst, fio, fres)
+        }
+        None => (p, st, io, res),
+    };
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -421,11 +483,12 @@ pub fn emit(
             })
         };
         let forms = [
-            ("without early-outs", form(ir::without_early_outs(p))),
-            ("without skips", form(ir::without_skips(p, false))),
+            ("without early-outs", "no_early", form(ir::without_early_outs(p))),
+            ("without skips", "no_skips", form(ir::without_skips(p, false))),
         ];
-        for (name, f) in &forms {
+        for (name, tag, f) in &forms {
             if let Some((p, st, io, res)) = f {
+                let _g = wave32_audit::AttemptGuard::new(tag);
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
@@ -437,21 +500,31 @@ pub fn emit(
         // and commit blocks or destroy the descriptor selection loop.
         let deep = form(ir::without_skips(p, true));
         if let Some((p, st, io, res)) = &deep {
+            let _g = wave32_audit::AttemptGuard::new("deep_skips");
             let again = emit_program(c, native, p, st, io, res);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        let candidates = std::iter::once((p, st, io, res)).chain(
-            forms.iter().filter_map(|(_, f)| f.as_ref()).chain(deep.as_ref())
-                .map(|(p, st, io, res)| (p, st, io, res)));
-        for (base, st, io, res) in candidates {
+        let candidates = std::iter::once(("orig", (p, st, io, res))).chain(
+            forms.iter().filter_map(|(_, tag, f)| f.as_ref().map(|x| (*tag, (&x.0, &x.1, &x.2, &x.3))))
+                .chain(deep.as_ref().map(|x| ("deep_skips", (&x.0, &x.1, &x.2, &x.3)))),
+        );
+        for (base_tag, (base, st, io, res)) in candidates {
             if !exact_only && idiom(base, st) {
+                let _g = wave32_audit::AttemptGuard::new(base_tag);
                 let local = lower::with_local_waves(|| emit_program(c, native, base, st, io, res));
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
             }
+            let wtag = match base_tag {
+                "orig" => "widen_orig",
+                "no_early" => "widen_early",
+                "no_skips" => "widen_skips",
+                _ => "widen_deep",
+            };
+            let _g = wave32_audit::AttemptGuard::new(wtag);
             let again = widen(c, native, base, why);
             report("wave-wide branches", &again);
             if done(&again) {
@@ -631,15 +704,20 @@ fn widen(
     }
 }
 
-/// The translated program, and the wave size it requires of the host.
-fn emit_program(
+/// Extracts ISG1/OSG1/PSG1 signatures and mesh stride from the container.
+#[allow(clippy::type_complexity)]
+fn prepare_signatures(
     c: &Container,
     native: &NativeProgram,
-    p: &ir::Program,
-    st: &structure::Structured,
-    io: &io::Io,
-    res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<
+    (
+        Vec<container::SigElement>,
+        Vec<container::SigElement>,
+        Vec<container::SigElement>,
+        u32,
+    ),
+    ShaderError,
+> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -713,6 +791,19 @@ fn emit_program(
         }
         _ => 0,
     };
+    Ok((inputs, outputs, prims, mesh_stride))
+}
+
+/// The translated program, and the wave size it requires of the host.
+fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let (inputs, outputs, prims, mesh_stride) = prepare_signatures(c, native)?;
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -748,6 +839,51 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
+}
+
+/// Emits a console Wave64 compute shader via 2-to-1 lane-pair lowering for 32-lane hosts.
+fn emit_program_lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let (inputs, outputs, prims, mesh_stride) = prepare_signatures(c, native)?;
+    let l = lower::lane_pairs::lower_lane_pairs(&lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs,
+        outputs,
+        prims,
+        mesh_stride,
+    })?;
+    Ok(HostShader {
+        stage: native.stage,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        static_samplers: l
+            .samplers
+            .iter()
+            .enumerate()
+            .map(|(n, &w)| {
+                let mut s = StaticSampler::from_words(w);
+                if l.cmp_samplers >> n & 1 != 0 {
+                    s.filter |= 0x80;
+                }
+                s
+            })
+            .collect(),
+        samplers: l.samplers,
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+    })
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

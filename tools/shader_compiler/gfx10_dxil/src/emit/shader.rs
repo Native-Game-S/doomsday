@@ -582,6 +582,9 @@ impl Shader {
         } else {
             self.m.localize_heap_handles();
         }
+        super::wave32_audit::observe_final_shader(&self);
+        #[cfg(all(test, windows))]
+        super::wave32_equiv_tests::capture_finished_shader(&self);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

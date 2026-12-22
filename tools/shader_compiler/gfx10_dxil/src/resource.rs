@@ -226,6 +226,7 @@ pub fn track(
     for (b, block) in p.blocks.iter().enumerate() {
         t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
+            t.at_inst.set(Some(i));
             let site = (b, i);
             let fail = |what| ShaderError::Unsupported {
                 offset: inst.machine.offset,
@@ -335,6 +336,7 @@ pub fn track(
     }
     // What follows traces no access of one block.
     t.at.set(None);
+    t.at_inst.set(None);
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
@@ -413,6 +415,8 @@ struct Tracer<'a> {
     rpo: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<usize>>,
+    /// The instruction index inside `at` being traced ([`Self::live`]).
+    at_inst: std::cell::Cell<Option<usize>>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -480,6 +484,7 @@ impl<'a> Tracer<'a> {
             meets: Default::default(),
             rpo,
             at: Default::default(),
+            at_inst: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -1124,6 +1129,13 @@ impl<'a> Tracer<'a> {
             .ok_or("a descriptor not in SGPRs")?;
         // Only the lanes that reach the access read the descriptor.
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        if crate::emit::host_max_wave() == 32
+            && let Some(lanes) = self.lanes
+            && let Some(ii) = self.at_inst.get()
+            && let Some(g) = lanes.guards.get(at).and_then(|v| v.get(ii)).copied().flatten()
+        {
+            known.push((g, true));
+        }
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
@@ -1276,6 +1288,12 @@ impl<'a> Tracer<'a> {
             return t;
         };
         let mut known = vec![(lanes.reach[at], true)];
+        if crate::emit::host_max_wave() == 32
+            && let Some(ii) = self.at_inst.get()
+            && let Some(g) = lanes.guards.get(at).and_then(|v| v.get(ii)).copied().flatten()
+        {
+            known.push((g, true));
+        }
         for _ in 0..MAX_JOINS {
             let Term::Value(v) = t else { break };
             let Some((block, i)) = self.phis[v.0 as usize] else {
