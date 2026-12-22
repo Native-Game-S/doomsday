@@ -59,9 +59,10 @@ const BUILTIN_FOLD_1D_X4_KEYS: [([u8; 16], u32); 11] = [
     ([0xff, 0x32, 0x59, 0x58, 0xa4, 0x13, 0x5c, 0x86, 0x45, 0xde, 0xdc, 0x53, 0x4e, 0x1c, 0x2f, 0x3c], 0),
 ];
 
-/// Deterministic git-tracked list of R2-04 / OI-011 9 indirect-dispatch producer CS shaders.
+/// Deterministic git-tracked list of offline indirect-dispatch producer CS rewrite rules
+/// (R2-04 / OI-011 9 folded producers + `meshlet_tessellation:CS_CalcChunkOffsets` PC `(X,1,1)` fix).
 /// Authoritative mapping: `docs/native/OI_011_D3_AUDIT.md` §2.1 & §2.2.
-const BUILTIN_EI_PRODUCER_RULES: [([u8; 16], EiFoldRule); 9] = [
+const BUILTIN_EI_PRODUCER_RULES: [([u8; 16], EiFoldRule); 10] = [
     // shadowmask:CS_SetShadowMaskIndirectArgs_c915f185_Wrapped (Mode B in-place: +0=(ceil(X/4),4,1), +12=X)
     (
         [0x73, 0x34, 0xbd, 0xa1, 0x51, 0xab, 0xb1, 0x13, 0xe8, 0x0b, 0x8b, 0xe9, 0x63, 0x67, 0x55, 0x04],
@@ -106,6 +107,11 @@ const BUILTIN_EI_PRODUCER_RULES: [([u8; 16], EiFoldRule); 9] = [
     (
         [0xd6, 0x78, 0x29, 0xd2, 0x96, 0xf5, 0xf6, 0x52, 0x84, 0x4a, 0x35, 0xfc, 0xee, 0xce, 0xaf, 0x97],
         EiFoldRule::ProducerModeAAtomicAll { expected_atomics: 2 },
+    ),
+    // meshlet_tessellation:CS_CalcChunkOffsets_bef0f0d3_Wrapped: rewrite DispatchMesh indirect args (X,0,0,0) -> (X,1,1,0)
+    (
+        [0x36, 0x17, 0x72, 0xdc, 0xd2, 0xda, 0x74, 0xd8, 0x51, 0xa2, 0x22, 0xfc, 0xa8, 0x54, 0x92, 0xf5],
+        EiFoldRule::ProducerMeshTessCalcChunkOffsets,
     ),
 ];
 

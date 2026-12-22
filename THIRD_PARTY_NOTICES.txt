@@ -1,10 +1,11 @@
 THIRD-PARTY SOFTWARE NOTICES AND LICENSES
 =========================================
 
-This distribution contains proprietary closed-source components (runtime DLLs,
-launcher, and offline preparation tools), permissively licensed third-party
-components, Microsoft Windows SDK redistributable components, and ONE
-separately isolated GNU GPL v3.0 standalone CLI executable
+This distribution contains proprietary closed-source components (native runtime
+DLLs and offline preparation tools), an MIT-licensed open-source launcher UI
+shell (`tools/installer/`), permissively licensed third-party components,
+Microsoft redistributable components (`tools/dxil.dll`, `d3d12/D3D12Core.dll`),
+and ONE separately isolated GNU GPL v3.0 standalone CLI executable
 (`tools/shader_compiler.exe`).
 
 ==============================================================================
@@ -22,14 +23,25 @@ is NOT linked into any other binary in this package.
   (in binary packages: `tools/shader_compiler_NOTICE.txt`)
 
 ==============================================================================
-PART B — MICROSOFT WINDOWS SDK REDISTRIBUTABLE (`tools/dxil.dll`)
+PART B — MICROSOFT REDISTRIBUTABLE COMPONENTS (`tools/dxil.dll`, `d3d12/D3D12Core.dll`)
 ==============================================================================
 
-`tools/dxil.dll` is an unmodified redistributable component of the Microsoft
-Windows SDK (`Redist\D3D\x64\dxil.dll`, Copyright (c) Microsoft Corporation),
-used strictly for offline DXIL container validation and signing, redistributed
-unmodified pursuant to the Microsoft Windows SDK Distributable Code license
-terms.
+1. `tools/dxil.dll`
+   Unmodified redistributable component of the Microsoft Windows SDK
+   (`Redist\D3D\x64\dxil.dll`, Copyright (c) Microsoft Corporation), used
+   strictly for offline DXIL container validation and signing, redistributed
+   unmodified pursuant to the Microsoft Windows SDK Distributable Code license
+   terms.
+
+2. `d3d12/D3D12Core.dll`
+   Unmodified x64 redistributable runtime component of the Microsoft Direct3D 12
+   Agility SDK (`Microsoft.Direct3D.D3D12` 1.621.0, official NuGet source
+   `https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.621.0/microsoft.direct3d.d3d12.1.621.0.nupkg`,
+   `D3D12SDKVersion = 621`, `FileVersion = 1.621.0.0.20261130.2`,
+   Copyright (c) Microsoft Corporation, Authenticode signed by Microsoft
+   Corporation), listed in the package's `distributable files.txt` and
+   redistributed unmodified pursuant to the MICROSOFT SOFTWARE LICENSE TERMS
+   (MICROSOFT DIRECTX) included in `d3d12/LICENSE.txt`.
 
 ==============================================================================
 PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)

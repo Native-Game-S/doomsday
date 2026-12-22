@@ -50,6 +50,12 @@ pub enum EiFoldRule {
     /// `SR_buf_C` at `MAT + 320` and non-folded slots `32/64/96`): keep existing `AtomicAdd`
     /// untouched and append `AtomicUMax(h, 16, (old + delta + 3) >> 2)`.
     ProducerModeAAtomicMatOff0 { mat_off: u32 },
+    /// `361772dc` (`meshlet_tessellation:CS_CalcChunkOffsets_bef0f0d3_Wrapped`):
+    /// Console indirect `DispatchMesh` is 1D and ignores `ThreadGroupCountY`/`Z`, so the original
+    /// compute shader writes `(groups_x, 0, 0, 0, mask=15)` into the indirect mesh dispatch args
+    /// UAV (`u8`). Standard PC D3D12 executes `X * Y * Z` groups (`X * 0 * 0 = 0`), dropping every
+    /// tessellated meshlet draw (`MST_DS_*`). Rewrite in-place to `(groups_x, 1, 1, 0, mask=15)`.
+    ProducerMeshTessCalcChunkOffsets,
 }
 
 thread_local! {
@@ -96,6 +102,9 @@ pub(crate) fn apply_ei_fold(
         }
         EiFoldRule::ProducerModeAAtomicMatOff0 { mat_off } => {
             rewrite_mode_a_atomic_mat_off0(s, mat_off)
+        }
+        EiFoldRule::ProducerMeshTessCalcChunkOffsets => {
+            rewrite_mesh_tess_calc_chunk_offsets(s)
         }
     }
 }
@@ -466,4 +475,83 @@ fn rewrite_mode_a_atomic_mat_off0(s: &mut Shader, mat_off: u32) -> Result<(), Sh
     }
     append_atomic_umax_fold(s, targets);
     Ok(())
+}
+
+/// `361772dc` (`meshlet_tessellation:CS_CalcChunkOffsets_bef0f0d3_Wrapped`):
+/// Rewrite the single indirect `DispatchMesh` argument store `rawBufferStore(uav, off, X, 0, 0, 0, mask=15)`
+/// in-place to `rawBufferStore(uav, off, X, 1, 1, 0, mask=15)` so PC D3D12 dispatches `(X, 1, 1)` groups
+/// instead of `X * 0 * 0 = 0`.
+fn rewrite_mesh_tess_calc_chunk_offsets(s: &mut Shader) -> Result<(), ShaderError> {
+    let mut targets: Vec<u32> = Vec::new();
+    for blk in s.m.blocks() {
+        for &inst_id in &blk.body {
+            if let Some((140, args)) = call_dxop_code(&s.m, inst_id)
+                && args.len() == 10
+                && s.m.int_value(args[4]).is_none()
+                && s.m.int_value(args[5]) == Some(0)
+                && s.m.int_value(args[6]) == Some(0)
+                && s.m.int_value(args[7]) == Some(0)
+                && s.m.int_value(args[8]) == Some(15)
+            {
+                targets.push(inst_id);
+            }
+        }
+    }
+    if targets.len() != 1 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "meshlet_tessellation CS_CalcChunkOffsets expected exactly 1 rawBufferStore(X,0,0,0,mask=15)",
+        });
+    }
+    let c1 = s.m.i32(1);
+    if let Op::Call(_, ref mut args) = s.m.insts_mut()[targets[0] as usize].op {
+        args[5] = c1;
+        args[6] = c1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    #[test]
+    fn calc_chunk_offsets_rewrites_zero_yz_to_one() {
+        let mut s = Shader::new(false);
+        let void = s.t.void;
+        let i32t = s.t.i32;
+        let iu = s.m.undef(i32t);
+        let c0 = s.m.i32(0);
+        let mask15 = s.m.i8(15);
+        let align4 = s.m.i32(4);
+        let gid = s.op(0, "groupId.i32", Attr::ReadNone, i32t, 94, &[c0]);
+        let h_raw = s.m.undef(s.t.handle);
+        // Original console store: (groups_x, 0, 0, 0, mask=15)
+        let store = s.op(
+            0,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h_raw, c0, iu, gid, c0, c0, c0, mask15, align4],
+        );
+        let V::Inst(store_id) = store else {
+            panic!("expected store inst");
+        };
+        rewrite_mesh_tess_calc_chunk_offsets(&mut s).expect("rewrite must match single store");
+        let (code, args) = call_dxop_code(&s.m, store_id).expect("store dxop");
+        assert_eq!(code, 140);
+        assert_eq!(args[4], gid, "ThreadGroupCountX must be preserved");
+        assert_eq!(s.m.int_value(args[5]), Some(1), "ThreadGroupCountY must become 1");
+        assert_eq!(s.m.int_value(args[6]), Some(1), "ThreadGroupCountZ must become 1");
+        assert_eq!(s.m.int_value(args[7]), Some(0), "4th dword must stay 0");
+        assert_eq!(s.m.int_value(args[8]), Some(15), "mask must stay 15");
+    }
+
+    #[test]
+    fn calc_chunk_offsets_fails_closed_when_missing_target() {
+        let mut s = Shader::new(false);
+        assert!(rewrite_mesh_tess_calc_chunk_offsets(&mut s).is_err());
+    }
 }
