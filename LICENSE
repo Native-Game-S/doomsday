@@ -1,0 +1,84 @@
+doomsday Public Repository — License Overview & Component Boundaries
+====================================================================
+
+This repository and its accompanying GitHub Releases binary packages contain
+components under distinct licenses with strict process/module boundaries:
+
+1. Launcher UI Shell (`tools/installer/`) — MIT License
+2. Offline Shader Compiler (`tools/shader_compiler/`) — GNU GPL v3.0
+3. Closed-Source Core Runtime & Offline Toolchain Binaries (distributed only
+   in Release archives, NOT present as source in this repository) — Proprietary
+4. Third-Party Permissive Components & Microsoft Redistributables — See
+   `THIRD_PARTY_NOTICES.txt`
+
+--------------------------------------------------------------------
+1. MIT License — Launcher UI Shell (`tools/installer/`)
+--------------------------------------------------------------------
+
+Applies solely to the open-source launcher UI shell source files located under
+`tools/installer/` (and repository documentation files at the root level,
+excluding `tools/shader_compiler/` and third-party license notices).
+
+MIT License
+
+Copyright (c) 2026 Native-Game-S
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------
+2. GNU General Public License v3.0 — `tools/shader_compiler/`
+--------------------------------------------------------------------
+
+The offline shader compiler (`tools/shader_compiler/src/main.rs` and
+`tools/shader_compiler/gfx10_dxil/`) is licensed under the GNU General Public
+License, Version 3.0 (GPL-3.0).
+
+- Complete license text: `tools/shader_compiler/LICENSE`
+- Upstream attribution, modifications & corresponding source notice:
+  `tools/shader_compiler/NOTICE`
+
+In distributed binary packages, `tools/shader_compiler.exe` runs strictly as
+an independent external command-line subprocess during offline shader
+translation and is never statically or dynamically linked into any other
+binary.
+
+--------------------------------------------------------------------
+3. Proprietary Closed-Source Binaries (GitHub Releases Only)
+--------------------------------------------------------------------
+
+All other binaries distributed in official GitHub Release packages — including
+`assets/doomsday_native.dll`, `assets/doomsday_platform.dll`,
+`tools/rpf9_cooker.exe`, `tools/bink_cooker.exe`, `tools/pe_relinker.exe`,
+`tools/pso_prewarm.exe`, `tools/adapter_probe.exe`, `tools/xm_c.dll`, and
+associated data manifests — are proprietary closed-source software.
+
+Copyright (c) 2026 Native-Game-S. All Rights Reserved.
+
+Permission is granted solely for personal, non-commercial use together with
+the user's own legally obtained original game files. Commercial use,
+modification, reverse engineering, or unauthorized redistribution of these
+proprietary binaries is prohibited.
+
+--------------------------------------------------------------------
+4. Third-Party & Microsoft Redistributable Components
+--------------------------------------------------------------------
+
+Permissive third-party notices (MIT / Apache-2.0 / Unlicense) and Microsoft
+redistributable runtime notices (`tools/dxil.dll`, `d3d12/D3D12Core.dll`) are
+documented in `THIRD_PARTY_NOTICES.txt`.
