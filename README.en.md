@@ -14,30 +14,31 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.6`)
+## Release Notes (`0.0.7`)
 
-### doomsday 0.0.6 Update (Cross-Vendor Native D3D12 Hardware Video Encoding & Faster Cooking)
+### doomsday 0.0.7 Update (Verified on RTX 4060 Ti 16 GB: NVIDIA Ped Black Blotch Fix & Cross-Process PSO Reuse)
 
-- **Cross-Vendor Native D3D12 Hardware H.264 Encoder (`ID3D12VideoEncoder` + Agility SDK `1.621.0`)**: Step 5 `bink_cooker.exe` now encodes via Microsoft's standard D3D12 Video Encode API across **NVIDIA NVENC / AMD VCN / Intel QSV**, with automatic 3-tier fallback (`D3D12 HW → MF HW MFT → MF SW MFT qvs=65`). Hardware encoding is now enabled by default for all hardware GPUs (**2 HW workers running in the background during Steps 2–4**, eliminating nearly all extra wait time on full installs).
-  - **RX 9070 Verified Results**: `631.8 fps` single-worker, `671.0 fps` 2-HW, `878.4 fps` hybrid 2HW+2SW; `0` D3D12 Debug Layer errors; `+1.69` to `+3.88 dB` higher Y PSNR than the prior software baseline across diverse clips (1080p, 1440p, odd-width `1635×720`, vertical, alpha, small) with equal/smaller file sizes (note: NVIDIA NVENC real-hardware throughput awaits `0.0.6` user feedback as the dev machine has AMD RX 9070 only).
-- **~11× Faster 208 GB RPF Movie Scan**: Skips RSC7 resource and chunked-compressed entries before seeking (`84 s → 7.45 s`, exact `789/789` unique movie parity) and passes a pre-scanned manifest to child workers with zero rescanning.
-- **No More SW MFT Thread Thrashing or RAM Spikes**: Caps software helper workers at `1/2/3` by CPU thread count at `BELOW_NORMAL` priority (eliminating `mfh264enc.dll` thread oversubscription and `RADAR_PRE_LEAK_64` warnings).
-- **Honest Pixel-Frame-Weighted Live Progress Bar**: Step 5 reports real pixel-frame work every 512 frames instead of stalling at `1%` during the longest opening clips.
-- **Zero-Recook Seamless Resume**: Existing `0.0.5` players who finished cooking skip all 8 steps after updating; users who paused mid-Step-5 click **Resume Translation** (`继续转译`) to skip already-cooked `.mp4` files and finish the rest rapidly.
+- **Eliminated NVIDIA Ped Clothing/Skin Black Triangles & Face Masks (Zero Runtime `DepthBias` Hacks, Zero Quality Loss)**:
+  - Disassembly of original Xbox RDNA2 shaders proved `SV_Position` uses unfused two-rounding `v_mac_f32`/`v_mad_f32` (bit-identical to `v_mul_f32 + v_add_f32`); lowering them to fused `FMad` caused NVIDIA to compile Depth-Prepass as 1-rounding `FFMA` while keeping G-Buffer as 2-rounding `FMUL+FADD`, producing `1..50 ULP` reverse-Z Early-Z rejection blotches;
+  - Updated the GPL-3.0 offline shader compiler (`tools/shader_compiler/`) to preserve strict unfused two-rounding `v_mad`/`v_mac` in geometry stages (VS/MS/GS; PS/CS untouched) and attach `!dx.precise` to all floating-point operations in the `SV_Position` backward slice (`25,905/25,905` validated on both Wave32 & Wave64 with `0` errors; **0 black blotches verified on RTX 4060 Ti 16 GB**).
+- **Fixed NVIDIA Cross-Process PSO Cache Reuse & `DXCache\*.toc` Flushing**:
+  - Deterministically pre-creates all `558/558` `G6PR RTS0` root signatures in ascending order immediately after `D3D12CreateDevice` across prewarm, selfcheck, and gameplay; writes wave-matched hot seed `pso_hot_seed_w{wave}_v6.bin` (`2,098` entries) in Step 8; switches clean exits to `ExitProcess(0)` so `nvwgf2umx.dll` runs `DLL_PROCESS_DETACH` and flushes `DXCache\*.toc`, and ensures active on-demand PSOs release on window close;
+  - **Verified on RTX 4060 Ti 16 GB + Windows 10 22H2**: full Step 8 `96,376/96,376` (`failed=0`) → standalone selfcheck **`120/120 PASS_FAST`** (`536.0 ms`, `DXCache +0.00 MiB`) → Cold Run #1 anchor foreground PSO wait dropped from `1,109 / 55,241 ms` to **`5 / 41.8 ms` (`-99.92%`)**, boot to 3D `84.7 s → 44.9 s` (Warm Run #2 **`39.7 s`**, `9 / 241.2 ms`), open-world steady-state `cold_compile = 0`.
+- **Incremental Upgrade**: Existing `0.0.4`–`0.0.6` users automatically skip Steps 1–5 (~280 GB assets & all 789 movies) and Step 7, re-running only Step 6 (shaders) and Step 8 (PSO prewarm); AMD RX 9070 1440p 1:1 steady-state remains `51.38 fps` with zero regression.
 
 ---
 
-## System Requirements (as of `0.0.6`)
+## System Requirements (as of `0.0.7`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.6`** (`v0.0.6`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.7`** (`v0.0.7`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
 | Component | Minimum | Recommended |
 |---|---|---|
-| **OS** | 64-bit Windows 10 2004 (19041)+<br>(GPU & driver must support D3D12 Enhanced Barriers; Win10 not yet hardware-verified) | 64-bit Windows 11 22H2 / 24H2+ |
+| **OS** | 64-bit Windows 10 2004 (19041)+<br>(GPU & driver must support D3D12 Enhanced Barriers; **verified on Win10 22H2**) | 64-bit Windows 11 22H2 / 24H2+ |
 | **CPU** | AVX2 / FMA / F16C / BMI1 / BMI2 / ADX / LZCNT / AES-NI / PCLMULQDQ / MOVBE / POPCNT / SSE4.2 (Intel 6th Gen+ / AMD Ryzen 1000+) | Modern 6-core / 12-thread CPU or higher<br>(AMD Zen 2+ automatically enables native path) |
-| **GPU (Currently Playable)** | **AMD** RX 6000 Series+ (12 GB VRAM; DXR 1.1 / Mesh Shaders / Enhanced Barriers / SM 6.6) | **AMD** RX 7000 / RX 9000 Series (16 GB VRAM; **verified on RX 9070 16 GB**) |
+| **GPU (Verified)** | **AMD** RX 6000+ / **NVIDIA** RTX 20+ (12 GB VRAM; DXR 1.1 / Mesh Shaders / Enhanced Barriers / SM 6.6) | **AMD** RX 7000/9000 / **NVIDIA** RTX 40+ (16 GB VRAM; **verified on RX 9070 16 GB & RTX 4060 Ti 16 GB**) |
 | **VRAM** | **12 GB** (8 GB VRAM is below minimum spec and not yet adapted) | **16 GB or more** |
 | **System RAM** | **16 GB** (requires ≥ 16 GB Windows pagefile; close memory-heavy background apps) | **32 GB or more** |
 | **Storage** | **≥ 320 GB** free space on target drive (translated output is ~280–290 GB; SSD strongly recommended) | Non-system NVMe SSD with ≥ 320 GB free |
@@ -53,12 +54,11 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
   - **8 GB VRAM GPUs (e.g., RX 9060 XT 8 GB) remain below the minimum specification**: dense downtown and multi-zone unload scenes at 1440p default max settings still exceed an 8 GB card's usable local budget by **~0.6–1.4 GiB**, which can spill into shared system memory/pagefile and cause stuttering or forced memory-protection termination (`0xDEAD0001`). The game does not automatically downgrade quality; 8 GB VRAM users may try selecting 1080p and sharing `F9` `mem_ledger.txt` snapshots.
 - **System RAM**: Measured 3D steady-state working set in `0.0.3` is **~7.8–9.5 GiB** (~10.4 GiB after 10 min multi-zone traversal) with steady virtual commit of **~17.6–20.0 GiB** (10-min peak ~24.7 GiB). **16 GB RAM is the minimum and 32 GB+ is recommended** (16 GB users should keep ≥ 16 GB system pagefile enabled and close heavy background applications).
 
-### 2. NVIDIA GPUs (In Progress: Awaiting `0.0.4` Real-Hardware Confirmation — Usability Not Guaranteed)
+### 2. NVIDIA GPUs (Verified on RTX 4060 Ti 16 GB in `0.0.7`; Wave32 Perf Optimization Ongoing)
 
-- **Current Status**: **`0.0.4`** adds clean prewarm device teardown, device environment alignment, hot-set tail ordering, automatic post-Step-8 standalone cache self-check, in-process parallel hot-set prewarming, and a shader-compile loading-watchdog companion targeting reported RTX 4070 / 4070 SUPER cross-process PSO recompilation. **On your first launch after updating, if the window title shows shader-compilation progress, please wait until you enter 3D and do not close the game** — subsequent launches will be significantly faster once cached.
-- **Unverified Notice**: Because the development machine lacks an NVIDIA GPU, **all NVIDIA cache-reuse, visual, and performance fixes remain unverified on NVIDIA hardware and await `0.0.4` feedback zips**.
-- **Experimentation Risk Warning**: If you have a GeForce RTX 20 / 30 / 40 / 50 series GPU (driver ≥ 531.18) and wish to test and report feedback, you may try at your own discretion, but **usability and smooth performance are explicitly not guaranteed** — you may still encounter **visual artifacting, rendering corruption, black screens, multi-second freezes/stutters, loading timeouts, or crashes**.
-- **Progress & Feedback**: Press `F9` in-game whenever you see rendering issues or severe frame drops, then click **Export Logs** in the launcher and submit the package in [Issues](https://github.com/Native-Game-S/doomsday/issues) (diagnostic logs may include local paths and memory excerpts — review before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
+- **Verified Hardware**: End-to-end verified on **NVIDIA GeForce RTX 4060 Ti 16 GB + Intel Core i5-12490F + Windows 10 22H2 (Driver 560.94)**: ped clothing/skin black blotches & face masks are eliminated, cross-process PSO selfcheck passes `120/120 PASS_FAST`, cold-boot foreground PSO wait dropped `-99.92%` (`55.2 s → 0.04 s`), steady-state 3D `cold_compile = 0`, and local VRAM stays at `~6.7–7.0 GiB`.
+- **Honest 1:1 Native Max-Quality Performance**: At 1:1 native render scale (no upscaler, full hardware RTGI + RT reflections, Series X max quality), RTX 4060 Ti 16 GB open-world steady-state measures **~25–32 fps at 1080p / ~19–23 fps at 1440p / ~12–14 fps at 4K** (`94.1%` GPU busy, reflecting both 128-bit memory bandwidth and Wave32 translation instruction overhead). Mid-range NVIDIA GPUs are recommended to run 1080p for now; dedicated Wave32 shader performance optimization and native upscaler support are planned next.
+- **Other Models**: Other GeForce RTX 20 / 30 / 40 / 50 models (driver ≥ 531.18) have not yet been individually tested. Press `F9` in-game if you encounter issues, click **Export Logs**, and share feedback in [Issues](https://github.com/Native-Game-S/doomsday/issues) (review logs for local paths before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
 
 ### 3. Intel / Other GPUs
 
@@ -68,7 +68,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6), including `doomsday-0.0.6.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7), including `doomsday-0.0.7.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -186,7 +186,9 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.2` (`seq=730`, [`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Added 16-bit integer typed-buffer lowering (`typed_int.rs`), Wave32 PS `nonUniformIndex` & `LKI-05` gating, Wave32 `v_rcp_f32` IEEE refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding. |
 | `doomsday-0.0.3` (`seq=735`, [`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 | `doomsday-0.0.4` (`seq=740`, [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| **`doomsday-0.0.5`** (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `doomsday-0.0.5` (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `doomsday-0.0.6` (`seq=745`, [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| **`doomsday-0.0.7`** (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
 
 ---
 

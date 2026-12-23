@@ -14,30 +14,31 @@
 
 ---
 
-## 更新公告（`0.0.6`）
+## 更新公告（`0.0.7`）
 
-### doomsday 0.0.6 更新公告（跨厂商原生 D3D12 硬件视频编码与转译大幅提速）
+### doomsday 0.0.7 更新公告（RTX 4060 Ti 16 GB 实机闭环：根治 N 卡人物贴图黑块与跨进程 PSO 反复重编）
 
-- **跨厂商原生 D3D12 硬件视频编码（`ID3D12VideoEncoder` + Agility SDK `1.621.0`）**：第 5 步 `bink_cooker.exe` 新增原生 D3D12 硬件 H.264 编码器，自动适配 **NVIDIA NVENC / AMD VCN / Intel QSV**，保留 `D3D12 HW → MF HW MFT → MF SW MFT (qvs=65)` 三级自动回退；解除仅 AMD 开启硬件编码的限制，全部硬件显卡默认启用 **2 路 HW 并在第 2–4 步磁盘转换期间后台并行跑完**（首次完整转译视频环节几乎零额外等待）。
-  - **RX 9070 实测证据**：单路 D3D12 编码达 **`631.8 fps`**、2 路 HW 达 **`671.0 fps`**、混合 2HW+2SW 达 **`878.4 fps`**；D3D12 Debug Layer `0` 错误；异构样本（1080p/1440p/奇宽 `1635×720`/竖屏/透明通道/小图）PSNR 反超旧软件基线 **`+1.69 ~ +3.88 dB`** 且体积更小（注：开发机无 NVIDIA 真卡，N 卡 NVENC 实机速率待 `0.0.6` 玩家反馈确认）。
-- **208 GB 全盘 RPF 扫描提速约 11×**：跳过 RSC7 资源项与分块压缩项的无效随机寻道（实测 `84 s → 7.45 s`，`789/789` 唯一影片与基线完全一致），且主进程导出扫描清单供全部子进程复用，零重复扫描。
-- **消除软件协同线程争抢与内存暴涨**：针对 Windows `mfh264enc.dll` 单进程默认多核满载特性，按 CPU 线程数合理收敛软件协同进程数（`1/2/3`）并设为低优先级（`BELOW_NORMAL`），显著降低内存占用与系统内存预警。
-- **诚实的像素帧加权实时进度条**：第 5 步按像素帧工作量每 512 帧刷新进度，不再在开头几条长片阶段长时间停在 `1%`。
-- **零重转译无缝续跑**：已转译完成的 `0.0.5` 用户升级 `0.0.6` 后跳过全部 8 步直接可玩（含 Windows 10 已在 `0.0.5` 实机验证通过第 1–4/6–7 步）；中途停在视频步骤的用户升级后点「继续转译」会自动跳过已转完视频并高速跑完剩余片段。
+- **根治 NVIDIA 人物服装/皮肤黑色三角块与面部黑膜（零运行时 `DepthBias` 补丁、零画质降级）**：
+  - 通过原盘 Xbox RDNA2 ISA 与 DXIL 逐指令对比，锁定根因为 `v_mac_f32`/`v_mad_f32`（原盘两步舍入非融合乘加）此前误降级为融合 `FMad`，导致 NVIDIA Depth-Prepass（1 步 `FFMA`）与 G-Buffer（2 步 `FMUL+FADD`）间产生 `1..50 ULP` 反向 Z 精度差并触发 Early-Z 误剔除；
+  - 离线着色器编译器（GPL-3.0 `tools/shader_compiler/`）在几何阶段（VS/MS/GS，不影响 PS/CS）按真实 RDNA2 语义保留非融合两步舍入 `v_mad`/`v_mac`，并为 `SV_Position` 反向切片全部浮点算术附着 `!dx.precise`；双波 `25,905/25,905` 着色器 `dxil.dll` 校验 `0` 错；**RTX 4060 Ti 16 GB 实机近景与开放世界白天人物黑块归零**。
+- **打通 NVIDIA 跨进程 PSO 缓存复用与 `DXCache\*.toc` 索引落盘**：
+  - 设备初始化后按升序确定性预创建全部 `558/558` 个 `G6PR RTS0` 根签名（消除跨进程静态采样器槽序漂移）；Step 8 同步输出波宽匹配热集种子 `pso_hot_seed_w{wave}_v6.bin`（`2,098` 条）；干净退出路径改用 `ExitProcess(0)` 确保 `nvwgf2umx.dll` 在 `DLL_PROCESS_DETACH` 正常落盘 `DXCache\*.toc`，并补齐窗口关闭时活跃 PSO 释放；
+  - **RTX 4060 Ti 16 GB + Windows 10 22H2 受控冷/热缓存实测**：全量 Step 8 `96,376/96,376` (`failed=0`) → 独立自检 **`120/120 PASS_FAST`**（`536.0 ms`，`DXCache +0.00 MiB`）→ 冷启 #1 锚点前台 PSO 等待从基线 `1,109 / 55,241 ms` 降至 **`5 / 41.8 ms`（`-99.92%`）**、进 3D 从 `84.7 s` 缩短至 **`44.9 s`**（热启 **`39.7 s`**、全程 `9 / 241.2 ms`），开放世界稳态 `cold_compile = 0`。
+- **增量升级免重转大资产**：已完成 `0.0.4`–`0.0.6` 转译的用户升级后自动跳过第 1–5 步（约 280 GB 游戏资产与全部 789 条视频）及第 7 步，仅自动重跑第 6 步着色器与第 8 步 PSO 预热；A 卡 RX 9070 1440p 1:1 稳态 `51.38 fps` 零退化。
 
 ---
 
-## 配置要求（以 `0.0.6` 时点为准）
+## 配置要求（以 `0.0.7` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.6`**（tag `v0.0.6`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.7`**（tag `v0.0.7`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
 | 项目 | 最低配置 | 推荐配置 |
 |---|---|---|
-| **操作系统** | 64 位 Windows 10 2004 (19041)+<br>（须显卡与驱动支持 D3D12 增强屏障；Win10 尚未实机验证） | 64 位 Windows 11 22H2 / 24H2+ |
+| **操作系统** | 64 位 Windows 10 2004 (19041)+<br>（须显卡与驱动支持 D3D12 增强屏障；**Win10 22H2 已实机验证通过**） | 64 位 Windows 11 22H2 / 24H2+ |
 | **处理器** | 支持 AVX2 / FMA / F16C / BMI1 / BMI2 / ADX / LZCNT / AES-NI / PCLMULQDQ / MOVBE / POPCNT / SSE4.2（Intel 6 代+ / AMD Ryzen 1000+） | 6 核 12 线程及以上现代 CPU<br>（AMD Zen 2+ 自动启用原生优化路径） |
-| **显卡（当前可玩）** | **AMD** RX 6000 系列+（12 GB 显存，支持 DXR 1.1 / Mesh Shaders / Enhanced Barriers / SM 6.6） | **AMD** RX 7000 / RX 9000 系列（16 GB 显存；**RX 9070 16 GB 实测通过**） |
+| **显卡（已实机验证）** | **AMD** RX 6000+ / **NVIDIA** RTX 20+（12 GB 显存，须支持 DXR 1.1 / Mesh Shaders / Enhanced Barriers / SM 6.6） | **AMD** RX 7000/9000 / **NVIDIA** RTX 40+（16 GB 显存；**RX 9070 16 GB 与 RTX 4060 Ti 16 GB 均已实机验证通过**） |
 | **显存** | **12 GB**（8 GB 显存低于最低配置、尚未适配） | **16 GB 及以上** |
 | **系统内存** | **16 GB**（须保留 ≥ 16 GB 系统页面文件并关闭高内存后台程序） | **32 GB 及以上** |
 | **硬盘空间** | 转译目标盘预留 **≥ 320 GB** 可用空间（完整产物约 280–290 GB，强烈建议 SSD） | 非系统盘 NVMe SSD，预留 ≥ 320 GB |
@@ -53,12 +54,11 @@
   - **8 GB 显存显卡（例如 RX 9060 XT 8 GB）仍低于最低配置、尚未完全适配**：在 1440p 默认最高画质下的市中心与跨区卸载场景仍超出本地显存预算约 **0.6–1.4 GiB**，溢出至系统共享内存/页面文件可能导致卡顿或被内存保护终止退出（`0xDEAD0001`）。本程序不会自动降质；8 GB 显存用户可尝试在启动器下拉框改选 1080p，并通过 `F9` 回传 `mem_ledger.txt` 协助评估。
 - **内存要求**：`0.0.3` 3D 稳态物理内存已压至约 **7.8–9.5 GiB**（10 分钟多区末态约 **10.4 GiB**），虚拟内存提交稳态约 **17.6–20.0 GiB**（10 分钟峰值约 **24.7 GiB**）。**最低 16 GB、推荐 32 GB+**（16 GB 内存用户请确保系统页面文件 ≥ 16 GB 并关闭浏览器等高内存占用程序）。
 
-### 2. NVIDIA 显卡（适配中：待 `0.0.4` 实机反馈验证，不保证可用）
+### 2. NVIDIA 显卡（`0.0.7` 已完成 RTX 4060 Ti 16 GB 实机闭环验证；Wave32 提帧优化进行中）
 
-- **当前状态**：在 **`0.0.4`** 中已针对 RTX 4070 / 4070 SUPER 反馈的“预热驱动缓存跨进程未复用导致首次进 3D 重编超时”落地预热干净释放 / 设备对齐 / 热集尾编、Step 8 后自动独立子进程缓存自检、进程内并行热集预热与编译进度看门狗配套；**更新后首次进游戏若标题显示「正在编译着色器（x 条）」请耐心等到进入 3D、不要中途关闭**，正常退出后再次启动会明显变快。
-- **未验证声明**：因开发机无 NVIDIA 真卡，**所有 N 卡缓存复用、画面与性能修复均尚未在 NVIDIA 真卡上实测，实际效果待 `0.0.4` 反馈包自动判定**。
-- **自行测试风险提示**：如果你使用 GeForce RTX 20 / 30 / 40 / 50 系列（驱动 ≥ 531.18）并愿意升级体验与反馈，可自行测试，但**明确不保证可用或流畅**，过程中仍可能出现**花屏、显示错误、黑屏、数秒级卡顿/冻结、加载超时或闪退**。
-- **进展与反馈**：游玩中遇到异常或明显掉帧直接按 `F9`，退出后在启动器点「导出日志」，欢迎在 [Issues](https://github.com/Native-Game-S/doomsday/issues) 提交反馈包协助定位（反馈日志可能包含本机路径与内存片段，公开上传前请先自检隐私，**切勿上传任何游戏原件、存档、PSO 缓存或已转译资产**）。
+- **实机验证型号**：已在 **NVIDIA GeForce RTX 4060 Ti 16 GB + Intel Core i5-12490F + Windows 10 22H2（驱动 560.94）** 上完成全流程实机闭环验证：人物服装/皮肤黑块与面部黑膜已归零，跨进程 PSO 复用自检 `120/120 PASS_FAST`，冷启前台 PSO 等待 `-99.92%`（`55.2 s → 0.04 s`），3D 稳态现编为 `0`，本地显存约 `6.7–7.0 GiB`。
+- **1:1 原生最高画质实测性能与诚实说明**：在 1:1 内部渲染比例（零升采样、全硬件光追 GI+反射、Series X 最高画质）下，RTX 4060 Ti 16 GB 开放世界稳态实测为 **1080p 约 25–32 fps / 1440p 约 19–23 fps / 4K 约 12–14 fps**（GPU 占用 `94.1%`，受 128-bit 显存带宽与 Wave32 翻译额外指令共同影响）；建议中端 N 卡优先选择 1080p，后续版本将专项推进 Wave32 着色器提帧优化与原生升采样支持。
+- **其它型号提示**：除 RTX 4060 Ti 16 GB 外的其它 GeForce RTX 20 / 30 / 40 / 50 系列显卡（驱动 ≥ 531.18）尚未逐一实机覆盖；游玩中若遇到异常请按 `F9`，退出后在启动器点「导出日志」并在 [Issues](https://github.com/Native-Game-S/doomsday/issues) 反馈（公开上传前请自检隐私，**切勿上传任何游戏原件、存档、PSO 缓存或已转译资产**）。
 
 ### 3. Intel / 其它显卡
 
@@ -68,7 +68,7 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)，含 `doomsday-0.0.6.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)，含 `doomsday-0.0.7.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
 2. 双击 `doomsday启动器.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
@@ -186,7 +186,9 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.2`（`seq=730`，[`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | 新增 16-bit 整数类型化缓冲通道（`typed_int.rs`）、Wave32 PS `nonUniformIndex` 与跨半波 `LKI-05` 门控、Wave32 `v_rcp_f32` IEEE 精度增强、`ds_swizzle_b32` 失活 lane 归零与 Wave32 冗余 `waveReadLaneFirst` 折叠。 |
 | `doomsday-0.0.3`（`seq=735`，[`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
 | `doomsday-0.0.4`（`seq=740`，[`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
-| **`doomsday-0.0.5`**（`seq=743`，[`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `doomsday-0.0.5`（`seq=743`，[`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `doomsday-0.0.6`（`seq=745`，[`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| **`doomsday-0.0.7`**（`seq=750`，[`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)） | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | 几何阶段保留非融合两步舍入 `v_mad`/`v_mac` 并为 `SV_Position` 反向切片全部浮点算术附着 `!dx.precise`（根治 NVIDIA 人物服装/皮肤 Early-Z 黑色三角块与面部黑膜）。 |
 
 ---
 

@@ -595,6 +595,15 @@ impl Shader {
         } else {
             self.m.localize_heap_handles();
         }
+        if !self.pixel && (self.threads.is_none() || self.mesh.is_some()) {
+            let pos_sig_ids: Vec<u32> = self
+                .outputs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| (e.kind == 3).then_some(idx as u32))
+                .collect();
+            self.m.mark_sv_position_precise(&pos_sig_ids);
+        }
         super::wave32_audit::observe_final_shader(&self);
         #[cfg(all(test, windows))]
         super::wave32_equiv_tests::capture_finished_shader(&self);
@@ -1056,5 +1065,144 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Cast, Op, Term};
+
+    #[test]
+    fn sv_position_precise_metadata_validates_with_dxil() {
+        let mut s = Shader::new(false);
+        s.inputs.push(SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+
+        let entry = s.entry;
+        let zero = s.m.i32(0);
+        let z8 = s.m.i8(0);
+        let one_i32 = s.m.i32(1);
+        let undef_i32 = s.m.undef(s.t.i32);
+        let vid = s.op(entry, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[zero, zero, z8, undef_i32]);
+        let vf = s.m.cast(entry, Cast::UiToFp, vid, s.t.f32);
+        let c1 = s.m.f32(1.0f32.to_bits());
+        let c2 = s.m.f32(2.0f32.to_bits());
+        let c3 = s.m.f32(3.0f32.to_bits());
+
+        // Non-position FMad feeding TEXCOORD0 (should NOT be marked precise).
+        let uv_mad = s.op(entry, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[vf, c2, c3]);
+        s.op(entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, z8, uv_mad]);
+
+        // SV_Position backward slice: FDivArcp + unfused fmul/fadd + FMad + FMax.
+        let rcp = s.m.fdiv_arcp(entry, c1, vf);
+        let pos_mul = s.m.bin_strict(entry, Bin::Mul, rcp, c2);
+        let pos_add = s.m.bin_strict(entry, Bin::Add, pos_mul, c3);
+        let pos_mad = s.op(entry, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[pos_add, c2, c3]);
+        let pos_max = s.op(entry, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[pos_mad, c1]);
+        for col in 0u8..4 {
+            let col_v = s.m.i8(col);
+            let val = if col == 3 { c1 } else { pos_max };
+            s.op(entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[one_i32, zero, col_v, val]);
+        }
+        s.m.terminate(entry, Term::Ret);
+
+        let mut dxil = s.finish();
+
+        #[cfg(windows)]
+        {
+            let mut v = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref(),
+            )
+            .expect("dxil.dll must be available to validate !dx.precise metadata");
+            v.validate(&mut dxil)
+                .expect("dxil.dll must validate SV_Position !dx.precise metadata");
+        }
+
+        // Also check the precise helper directly on a module: FDivArcp in slice becomes BinStrict,
+        // FP binops (fmul/fadd) and FP math calls in SV_Position slice get marked !dx.precise,
+        // and non-position ops (TEXCOORD0) do not.
+        let mut m = Module::default();
+        let void = m.void();
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let f_store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let f_store = m.function("dx.op.storeOutput.f32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_mad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let f_mad = m.function("dx.op.tertiary.f32", f_mad_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let f_load = m.function("dx.op.loadInput.f32", f_load_ty, Some(Attr::ReadNone), false);
+        let c0 = m.i32(0);
+        let c1_i32 = m.i32(1);
+        let c0_8 = m.i8(0);
+        let c1 = m.f32(1.0f32.to_bits());
+        let op4 = m.i32(4);
+        let op5 = m.i32(5);
+        let op46 = m.i32(46);
+        let x = m.call(b, f_load, vec![op4, c0, c0, c0_8, c0]);
+        let uv_mul = m.bin(b, Bin::Mul, x, c1);
+        let uv_mad = m.call(b, f_mad, vec![op46, uv_mul, c1, c1]);
+        m.call(b, f_store, vec![op5, c1_i32, c0, c0_8, uv_mad]);
+        let rcp_v = m.fdiv_arcp(b, c1, x);
+        let mul_v = m.bin_strict(b, Bin::Mul, rcp_v, c1);
+        let add_v = m.bin_strict(b, Bin::Add, mul_v, c1);
+        let mad_v = m.call(b, f_mad, vec![op46, add_v, c1, c1]);
+        m.call(b, f_store, vec![op5, c0, c0, c0_8, mad_v]);
+        m.terminate(b, Term::Ret);
+        m.mark_sv_position_precise(&[0]);
+        let V::Inst(rcp_id) = rcp_v else { unreachable!() };
+        let V::Inst(mul_id) = mul_v else { unreachable!() };
+        let V::Inst(add_id) = add_v else { unreachable!() };
+        let V::Inst(mad_id) = mad_v else { unreachable!() };
+        let V::Inst(uv_mul_id) = uv_mul else { unreachable!() };
+        let V::Inst(uv_id) = uv_mad else { unreachable!() };
+        assert!(
+            matches!(m.insts()[rcp_id as usize].op, Op::BinStrict(Bin::SDiv, _, _)),
+            "FDivArcp in SV_Position slice must become strict fdiv"
+        );
+        assert!(m.is_precise(rcp_id), "SV_Position fdiv must be marked !dx.precise");
+        assert!(m.is_precise(mul_id), "SV_Position fmul must be marked !dx.precise");
+        assert!(m.is_precise(add_id), "SV_Position fadd must be marked !dx.precise");
+        assert!(m.is_precise(mad_id), "SV_Position FMad must be marked !dx.precise");
+        assert!(!m.is_precise(uv_mul_id), "non-SV_Position fmul must NOT be marked !dx.precise");
+        assert!(!m.is_precise(uv_id), "non-SV_Position FMad must NOT be marked !dx.precise");
     }
 }

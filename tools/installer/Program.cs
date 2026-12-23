@@ -3990,7 +3990,7 @@ namespace GTA6Launcher {
                         inputsHash, peRelinkerSha, cpuSig, emb0Sha, emb1Sha);
                 case 8:
                     // Step 8: real assets\doomsday.exe --prewarm-pso v6 bound to GPU, driver, wave, cooked G6PR shaders.rpf, Sh#1/Sh#2, manifest, bundled D3D12Core.dll
-                    return string.Format("v4-ingame:s8:{0}:{1}:w{2}:{3}:{4}:{5}:{6}:{7}",
+                    return string.Format("v5-ingame:s8:{0}:{1}:w{2}:{3}:{4}:{5}:{6}:{7}",
                         adapterId, driverHex, wave, cookedShadersSha, emb0Sha, emb1Sha, manifestSha, d3d12CoreSha);
                 default:
                     return string.Format("v3:s{0}:{1}:w{2}", step, inputsHash, wave);

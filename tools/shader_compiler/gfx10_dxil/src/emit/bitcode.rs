@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 pub mod opt;
@@ -234,6 +234,11 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Instructions tagged with `!dx.precise !{i32 1}` (floating-point `dx.op.*`
+    /// intrinsics in the backward dataflow slice of `SV_Position`).
+    precise: HashSet<u32>,
+    /// Metadata node `!{i32 1}` used for `!dx.precise` attachments, if any.
+    precise_md: Option<Md>,
 }
 
 impl Module {
@@ -682,6 +687,155 @@ impl Module {
         live
     }
 
+    /// Marks every floating-point `dx.op.*` arithmetic call in the backward
+    /// dataflow slice of `SV_Position` (`pos_sig_ids`) with `!dx.precise !{i32 1}`
+    /// and removes the `arcp` FastMathFlag from any `FDivArcp` in that slice.
+    ///
+    /// Without `!dx.precise`, DXIL permits drivers (notably NVIDIA `nvwgf2umx`)
+    /// to reassociate, contract, or split `FMad` (`dx.op.tertiary.f32(46)`) and
+    /// `fdiv arcp` differently between a compact Depth-Prepass VS/MS and a large
+    /// G-Buffer VS/MS, causing ±1–3 ULP depth mismatch and Early-Z Z-fighting on
+    /// multi-bone skinned geometry.
+    pub(crate) fn mark_sv_position_precise(&mut self, pos_sig_ids: &[u32]) {
+        if pos_sig_ids.is_empty() {
+            return;
+        }
+        let live = self.live();
+        let mut in_slice = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mut lds_seeded = false;
+
+        let push_val = |in_slice: &mut [bool], work: &mut Vec<u32>, v: V| {
+            if let V::Inst(i) = v
+                && !in_slice[i as usize]
+            {
+                in_slice[i as usize] = true;
+                work.push(i);
+            }
+        };
+
+        for (i, inst) in self.insts.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            let Op::Call(fid, args) = &inst.op else {
+                continue;
+            };
+            let fname = self.funcs[*fid as usize].name.as_str();
+            let is_pos_store = (fname.starts_with("dx.op.storeOutput.") && args.len() >= 5)
+                || (fname.starts_with("dx.op.storeVertexOutput.") && args.len() >= 6);
+            if !is_pos_store {
+                continue;
+            }
+            if let Some(sig) = self.int_value(args[1])
+                && pos_sig_ids.contains(&(sig as u32))
+            {
+                push_val(&mut in_slice, &mut work, args[4]);
+            }
+        }
+
+        if work.is_empty() {
+            return;
+        }
+
+        let is_lds_ptr = |m: &Module, mut v: V| -> bool {
+            for _ in 0..8 {
+                match v {
+                    V::Global(g) => return m.globals[g as usize].space == 3,
+                    V::Inst(id) => match &m.insts[id as usize].op {
+                        Op::Gep(_, p, _) | Op::Cast(_, p) => v = *p,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        while let Some(id) = work.pop() {
+            let op = self.insts[id as usize].op.clone();
+            if let Op::Load(ptr) = op
+                && !lds_seeded
+                && is_lds_ptr(self, ptr)
+            {
+                lds_seeded = true;
+                for (si, sinst) in self.insts.iter().enumerate() {
+                    if live[si]
+                        && let Op::Store(sp, sv) = sinst.op
+                        && is_lds_ptr(self, sp)
+                    {
+                        push_val(&mut in_slice, &mut work, sv);
+                    }
+                }
+            }
+            for_each_operand(&op, |v| push_val(&mut in_slice, &mut work, v));
+        }
+
+        let mut marked_any = false;
+        for id in 0..self.insts.len() {
+            if !in_slice[id] {
+                continue;
+            }
+            let is_fp_ty = matches!(
+                self.types[self.insts[id].ty.0 as usize],
+                TypeDef::Float | TypeDef::Double
+            );
+            match &self.insts[id].op {
+                Op::FDivArcp(a, b) => {
+                    let (a, b) = (*a, *b);
+                    self.insts[id].op = Op::BinStrict(Bin::SDiv, a, b);
+                    if is_fp_ty {
+                        self.precise.insert(id as u32);
+                        marked_any = true;
+                    }
+                }
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv, _, _)
+                | Op::BinStrict(Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv, _, _) => {
+                    if is_fp_ty {
+                        self.precise.insert(id as u32);
+                        marked_any = true;
+                    }
+                }
+                Op::Call(fid, _) => {
+                    if !is_fp_ty {
+                        continue;
+                    }
+                    let fname = self.funcs[*fid as usize].name.as_str();
+                    let is_fp_math_intrinsic = matches!(
+                        fname,
+                        "dx.op.tertiary.f32"
+                            | "dx.op.tertiary.f64"
+                            | "dx.op.binary.f32"
+                            | "dx.op.binary.f64"
+                            | "dx.op.unary.f32"
+                            | "dx.op.unary.f64"
+                            | "dx.op.dot2.f32"
+                            | "dx.op.dot3.f32"
+                            | "dx.op.dot4.f32"
+                            | "dx.op.legacyF16ToF32"
+                    );
+                    if is_fp_math_intrinsic {
+                        self.precise.insert(id as u32);
+                        marked_any = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if marked_any && self.precise_md.is_none() {
+            let one = self.i32(1);
+            let one_md = self.md_value(one);
+            let node = self.md_node(vec![Some(one_md)]);
+            self.precise_md = Some(node);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_precise(&self, inst_id: u32) -> bool {
+        self.precise.contains(&inst_id)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -947,6 +1101,13 @@ impl Module {
             r.extend(chars(kind));
             w.record(6, &r);
         }
+        if self.precise_md.is_some() {
+            for (id, kind) in [(14u64, "dx.temp"), (MD_KIND_DX_PRECISE, "dx.precise")] {
+                let mut r = vec![id];
+                r.extend(chars(kind));
+                w.record(6, &r);
+            }
+        }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
@@ -961,10 +1122,15 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        let mut inst_ordinal: u64 = 0;
+        let mut precise_ordinals: Vec<u64> = Vec::new();
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
+                if self.precise.contains(&i) {
+                    precise_ordinals.push(inst_ordinal);
+                }
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
@@ -1026,6 +1192,7 @@ impl Module {
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
+                inst_ordinal += 1;
             }
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
@@ -1036,6 +1203,16 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+            inst_ordinal += 1;
+        }
+        if let Some(md) = self.precise_md
+            && !precise_ordinals.is_empty()
+        {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for &ord in &precise_ordinals {
+                w.record(11, &[ord, MD_KIND_DX_PRECISE, u64::from(md.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -1050,7 +1227,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
+const MD_KIND_DX_PRECISE: u64 = 15;
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {

@@ -627,8 +627,8 @@ namespace GTA6Launcher
 
             string tok8a = LauncherForm.ComputeStepTokenStatic(8, "in", 32, "r", "b", "s", "d", "p", "coreA", "man", "cpu", "10de:2783", "0020", "sh", "e0", "e1");
             string tok8b = LauncherForm.ComputeStepTokenStatic(8, "in", 32, "r", "b", "s", "d", "p", "coreB", "man", "cpu", "10de:2783", "0020", "sh", "e0", "e1");
-            Assert(tok8a.StartsWith("v4-ingame:s8:", StringComparison.Ordinal) && tok8a != tok8b,
-                "core_step8_token_v4_ingame_and_agility_bound");
+            Assert(tok8a.StartsWith("v5-ingame:s8:", StringComparison.Ordinal) && tok8a != tok8b,
+                "core_step8_token_v5_ingame_and_agility_bound");
 
             string fbDir = Path.Combine(dir, "fb_prewarm_logs");
             Directory.CreateDirectory(fbDir);

@@ -4026,6 +4026,28 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, zeros, signed, r)
     }
 
+    /// True for geometry-producing stages (VS/MS/GS) that emit `SV_Position`.
+    /// Pixel and compute stages never participate in Depth-Prepass vs G-Buffer
+    /// `SV_Position` invariance and keep fused `FMad` everywhere.
+    fn is_geometry_stage(&self) -> bool {
+        !self.s.pixel && (self.s.threads.is_none() || self.s.mesh.is_some())
+    }
+
+    /// Unfused two-rounding multiply-add (`round(a * b) + c`), matching RDNA
+    /// `v_mad_f32` / `v_mac_f32` / `v_madak_f32` / `v_madmk_f32` bit-for-bit.
+    ///
+    /// On Xbox Scarlett RDNA2, `v_mad_f32`/`v_mac_f32` performs two IEEE-754
+    /// roundings (`round(a * b) + c`) — bit-identical to `v_mul_f32` followed by
+    /// `v_add_f32`. Lowering them to `dx.op.tertiary.f32(FMad)` let NVIDIA
+    /// compile `PositionOnly` Depth-Prepass `v_mac_f32` to 1-rounding `FFMA`
+    /// while keeping G-Buffer `v_mul_f32 + v_add_f32` as 2-rounding `FMUL+FADD`,
+    /// causing ±1..20 ULP reverse-Z depth mismatch and Early-Z black blotches on
+    /// pre-skinned peds.
+    fn unfused_mad(&mut self, a: V, b: V, c: V) -> V {
+        let p = self.s.m.bin_strict(self.cur, Bin::Mul, a, b);
+        self.s.m.bin_strict(self.cur, Bin::Add, p, c)
+    }
+
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -9675,7 +9697,14 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let r = match name {
-                    "v_fmac_f32" | "v_mac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_mac_f32" => {
+                        if self.is_geometry_stage() {
+                            self.unfused_mad(a, bb, acc)
+                        } else {
+                            self.fmad(a, bb, acc)
+                        }
+                    }
                     _ => self.legacy_mad(a, bb, acc),
                 };
                 if name != "v_mac_legacy_f32"
@@ -9691,6 +9720,8 @@ impl<'a> Lower<'a> {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = if name == "v_mad_legacy_f32" {
                     self.legacy_mad(a, bb, cc)
+                } else if self.is_geometry_stage() {
+                    self.unfused_mad(a, bb, cc)
                 } else {
                     self.fmad(a, bb, cc)
                 };
