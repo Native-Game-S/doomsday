@@ -6469,7 +6469,7 @@ namespace GTA6Launcher {
                 string playtestsDir = Path.Combine(buildDir, "playtests");
                 if (Directory.Exists(playtestsDir)) {
                     string[] markTextFiles = new string[] {
-                        "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv", "gpu_pass_top.txt"
+                        "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv", "gpu_pass_top.txt", "mem_ledger.txt"
                     };
                     var allMarkDirs = new List<KeyValuePair<string, string>>();
                     foreach (string sessDir in Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly)) {

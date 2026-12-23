@@ -14,22 +14,22 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.2`)
+## Release Notes (`0.0.3`)
 
-### doomsday 0.0.2 Release Announcement
+### doomsday 0.0.3 Release Announcement
 
-- **NVIDIA Facial Blendshape & Dark-Patch / Block Artifact Fixes**: Reworked offline 16-bit integer typed-buffer lowering, Wave32 pixel-shader heap descriptor uniformity (`nonUniformIndex` / `LKI-05` gating), Wave32 `v_rcp_f32` precision refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding (*Note: the development machine has no NVIDIA GPU, so real-world visual and performance improvements await confirmation from NVIDIA players after upgrading to `0.0.2`*).
-- **Vehicle / Driving Crash Fix**: Resolved a sporadic crash caused by concurrent compute buffer corruption in certain vehicle and driving scenes.
-- **Lower F9 Replay Recording Overhead & VRAM-Adaptive RTAS Cache**: Continuous F9 replay recording now hardware-downscales to 720p / 30 fps (skipping menu/pause screens) while keeping lossless native-resolution `F9` screenshots; static ray-tracing BLAS standby budgets now scale automatically with GPU VRAM capacity to relieve pressure on 12 GB GPUs.
-- **Improved Zero-Setup Feedback Export**: When encountering non-moving lips, dark patches, visual glitches, or severe frame drops, simply press `F9` in-game and click **Export Logs** in the launcher after exiting — raw native screenshots, 720p replay clips, and GPU pass timing snapshots (including automatic low-FPS snapshots) are packed automatically with no environment variables or extra setup required.
-- **Ongoing Compatibility Notice**: NVIDIA GPUs remain under active adaptation and may still experience loading timeouts, stutters, visual glitches, or rendering errors; **8 GB VRAM remains below the 12 GB minimum specification and is not yet adapted** (try selecting 1080p); real-world improvement of the `0.0.1` 1 ms system timer on 42 FPS frame-pacing sawtooth still awaits confirmation on clean systems.
-- **Upgrading**: Existing installs (`0.0.1` and older) can upgrade directly via **Check for Updates / Restart to Update** in the launcher, or by extracting the new archive over the launcher directory (saves and preferences are preserved; only shader compilation, PSO prewarming, and relinking refresh while original file verification, textures, and movies are skipped automatically; never upload original game files or saves when reporting issues).
+- **Pure-Native VRAM & RAM Release / Loading Optimizations (Zero Quality Downgrade)**: Added a 4 KiB small-texture pool (`SmallTexPool`) alongside finer-grained texture (16 MiB segregated), sparse tile (8 MiB), buffer (16 MiB 3-class best-fit), and RTAS (16 MiB) pools; synchronized static ray-tracing geometry sidecar eviction on BLAS LRU eviction; enabled background `MEM_DECOMMIT` for sparse streamed texture CPU pages; accelerated `CommandAllocator` rotation; and added live DXGI/OS memory-pressure idle-pool trimming. Measured on RX 9070 at 2560×1440 native 1:1 max settings (RT ON): steady VRAM dropped another **~1.6–1.8 GiB** (~6.7 GiB opening / ~7.0 GiB vegetation / ~7.1 GiB driving / ~7.7 GiB downtown), multi-zone unload and 10-minute traversal now genuinely release VRAM instead of ratcheting monotonically (**-0.5 to -0.76 GiB** post-peak drop-back), and 3D steady working set fell to **~7.8–9.5 GiB**.
+- **Unresponsive Scene & Prompt Input Fixes**: Added missing contextual/script/minigame actions, script stick axes, and safe unnamed `P` actions (e.g., apartment box/object inspection), and fixed fixed-camera interactive scenes (TV / close-up inspection) being misclassified as Pause Menu and locking out `World3D` keys.
+- **TV Hold-`Esc` vs Pause Menu Conflict Fix**: In 3D gameplay, holding `Esc` (≥ 250 ms) now emits only Quit/Cancel actions without popping the Pause Menu, while a short `Esc` tap (< 250 ms) toggles the Pause Menu cleanly on release (without re-opening when closing menus); `Backspace` also works as a secondary quit key.
+- **Automatic Memory/VRAM Ledger in `F9` Marks & Log Export**: Pressing `F9` now automatically saves `mem_ledger.txt` (and embeds structured memory stats in `mark.json`), included automatically when clicking **Export Logs** in the launcher.
+- **Honest Compatibility Notice**: Because this release strictly avoids visual/streaming downgrades, **8 GB VRAM remains below the 12 GB minimum specification** with a remaining **~0.6–1.4 GiB** gap in dense downtown/multi-zone 1440p max-quality scenes (try 1080p and share `F9` `mem_ledger.txt`); NVIDIA GPU fixes remain awaiting real-hardware confirmation from NVIDIA players.
+- **Upgrading**: Existing `0.0.2` installs can upgrade directly via **Check for Updates / Restart to Update** in the launcher (or extract over the launcher directory) — only the runtime DLLs and launcher update, with **zero texture/video/shader recooking or PSO re-prewarming required** (saves and preferences are preserved; never upload original game files or saves).
 
 ---
 
-## System Requirements (as of `0.0.2`)
+## System Requirements (as of `0.0.3`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.2`** (`v0.0.2`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.3`** (`v0.0.3`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -49,9 +49,9 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 - **Architecture & Driver Requirements**: Requires DXR 1.1, Mesh Shaders, D3D12 Enhanced Barriers, Shader Model 6.6, and a 1,000,000-descriptor View Heap (AMD Radeon RX 6000 / RX 7000 / RX 9000 Series; Adrenalin 23.2.1 minimum, latest stable release strongly recommended; RX 5000 and older lack DXR 1.1 and Mesh Shaders). **Other AMD GPU models have not yet been tested.**
 - **OS & Agility SDK**: Requires 64-bit Windows 10 2004 (19041)+ or Windows 11 (Win11 22H2+ recommended). The release package bundles Microsoft's official redistributable D3D12 Agility SDK (`d3d12/D3D12Core.dll` 1.621.0), loaded automatically whenever the driver supports D3D12 Enhanced Barriers.
 - **VRAM & 8 GB GPU Warning**:
-  - Measured local VRAM usage on RX 9070 16 GB at 2560×1440 native 1:1 max settings: **~7.5–8.2 GiB** in opening/light scenes and **~8.6–9.9 GiB** during city walking/driving/extended roaming. Therefore **12 GB VRAM is the minimum and 16 GB+ is recommended**.
-  - **8 GB VRAM GPUs (e.g., RX 9060 XT 8 GB) are below the minimum specification and not yet adapted**: at 1440p default max settings, VRAM demand exceeds the local budget and spills into shared system memory/pagefile, which can cause severe stuttering, visual glitches, or forced memory-protection termination (`0xDEAD0001`). The game does not automatically downgrade quality; 8 GB VRAM users may try selecting 1080p in the launcher dropdown, but stability is not guaranteed.
-- **System RAM**: Measured 3D steady-state working set is **~10.7–13.1 GiB** with virtual commit peaks of **~22.5–24.6 GiB**. **16 GB RAM is the minimum and 32 GB+ is recommended** (8 GB VRAM + 16 GB RAM systems have been observed hitting commit limits and being terminated by memory protection after VRAM spill; 16 GB users must keep ≥ 16 GB system pagefile enabled and close heavy background applications).
+  - Measured local VRAM usage in `0.0.3` (zero quality downgrade) on RX 9070 16 GB at 2560×1440 native 1:1 max settings: **~6.7–7.0 GiB** in opening/vegetation scenes and **~7.1–7.7 GiB** during driving/downtown roaming, with genuine post-peak release across zone changes. Therefore **12 GB VRAM is the minimum and 16 GB+ is recommended**.
+  - **8 GB VRAM GPUs (e.g., RX 9060 XT 8 GB) remain below the minimum specification**: dense downtown and multi-zone unload scenes at 1440p default max settings still exceed an 8 GB card's usable local budget by **~0.6–1.4 GiB**, which can spill into shared system memory/pagefile and cause stuttering or forced memory-protection termination (`0xDEAD0001`). The game does not automatically downgrade quality; 8 GB VRAM users may try selecting 1080p and sharing `F9` `mem_ledger.txt` snapshots.
+- **System RAM**: Measured 3D steady-state working set in `0.0.3` is **~7.8–9.5 GiB** (~10.4 GiB after 10 min multi-zone traversal) with steady virtual commit of **~17.6–20.0 GiB** (10-min peak ~24.7 GiB). **16 GB RAM is the minimum and 32 GB+ is recommended** (16 GB users should keep ≥ 16 GB system pagefile enabled and close heavy background applications).
 
 ### 2. NVIDIA GPUs (In Progress: Unverified on NVIDIA Hardware — Usability Not Guaranteed)
 
@@ -68,7 +68,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2), including `doomsday-0.0.2.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3), including `doomsday-0.0.3.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
