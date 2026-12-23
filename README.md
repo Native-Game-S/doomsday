@@ -1,6 +1,6 @@
 # doomsday — Windows 原生 D3D12 移植公开仓库
 
-> **doomsday for Windows — Open-Source Launcher Shell, GPL-3.0 Corresponding Source & Binary Releases**
+**简体中文** | [English](README.en.md)
 
 本仓库是 `doomsday`（Xbox Series 版原生 Windows / D3D12 移植项目）的公开仓库，包含三部分内容：
 
@@ -51,14 +51,6 @@
 
 - **未测试，不支持**。
 
-### System Requirements Summary (English — as of `doomsday-bf4b935`)
-
-- **OS**: 64-bit Windows 10 2004 (19041)+ / Windows 11 (Win11 22H2+ recommended; bundles official D3D12 Agility SDK `D3D12Core.dll` 1.621.0; GPU & driver must support D3D12 Enhanced Barriers, DXR 1.1, Mesh Shaders, and SM 6.6).
-- **AMD GPUs (Playable)**: Verified on **Radeon RX 9070 16 GB** at 2560×1440 native max settings (1:1, no upscaling). **12 GB VRAM minimum, 16 GB+ recommended** (1440p measured ~8.6–9.9 GiB in open-world traversal). **8 GB VRAM cards (e.g., RX 9060 XT 8 GB) are below minimum spec and not yet adapted** — VRAM oversubscription may cause stutters, visual glitches, or memory-protection termination (`0xDEAD0001`). Other AMD models are untested.
-- **NVIDIA GPUs (Not playable in `doomsday-bf4b935`)**: Currently **cannot reliably enter gameplay** (first launch may time out during PSO compilation on loading; subsequent launches may occasionally enter 3D with multi-second freezes/stutters). You may experiment at your own discretion (e.g., multiple launches, setting NVIDIA Control Panel Shader Cache Size to Unlimited), but **functionality is not guaranteed** and **artifacting, rendering errors, black screens, freezes, or crashes** may occur. Fixes are in progress on a separate branch with no ETA.
-- **Intel / Other GPUs**: Untested and unsupported.
-- **RAM / Storage**: **16 GB RAM minimum** (with ≥ 16 GB pagefile), **32 GB recommended**; **≥ 320 GB free SSD space** for local translated output.
-
 ---
 
 ## 下载与转译使用说明
@@ -74,7 +66,7 @@
 
 ---
 
-## 许可与隔离边界（License & Process-Isolation Boundary）
+## 许可与隔离边界
 
 本仓库与二进制发布包的完整许可划分见根目录 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)：
 
@@ -91,7 +83,7 @@
 
 ---
 
-## 从源码构建与测试（Build & Test）
+## 从源码构建与测试
 
 ### 1. 启动器 UI 壳（`tools/installer/`，MIT）
 
@@ -185,7 +177,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
 ├── .gitignore
 ├── LICENSE                           # 许可边界总览（启动器壳 MIT / shader_compiler GPL-3.0 / 发布包闭源声明）
-├── README.md                         # 项目说明、配置要求、构建与发版对照表
+├── README.md                         # 项目说明（简体中文）：配置要求、构建与发版对照表
+├── README.en.md                      # 项目说明（English）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方开源组件与微软可再分发组件（dxil.dll / D3D12Core.dll）声明
 └── tools/
     ├── installer/                    # MIT 许可：开源启动器 UI 壳（WPF 单文件界面与独立测试）
