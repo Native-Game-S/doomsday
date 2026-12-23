@@ -153,7 +153,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let mut ir = lower_ir(parts)?;
     let rule = super::ei_fold::current_ei_fold_rule();
     if rule != super::ei_fold::EiFoldRule::None {
-        super::ei_fold::apply_ei_fold(&mut ir.shader, &mut ir.root_srvs, rule)?;
+        super::ei_fold::apply_ei_fold(&mut ir.shader, &mut ir.root_srvs, rule, false)?;
     }
     #[cfg(test)]
     let nonuniform_handles = ir.shader.nonuniform_handles;

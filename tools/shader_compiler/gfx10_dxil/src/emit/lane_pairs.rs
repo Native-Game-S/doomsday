@@ -268,7 +268,11 @@ pub(crate) fn lower_lane_pairs_ir(parts: &Parts) -> Result<LoweredIr, ShaderErro
 }
 
 pub(crate) fn lower_lane_pairs(parts: &Parts) -> Result<Lowered, ShaderError> {
-    let ir = lower_lane_pairs_ir(parts)?;
+    let mut ir = lower_lane_pairs_ir(parts)?;
+    let rule = super::super::ei_fold::current_ei_fold_rule();
+    if rule != super::super::ei_fold::EiFoldRule::None {
+        super::super::ei_fold::apply_ei_fold(&mut ir.shader, &mut ir.root_srvs, rule, true)?;
+    }
     #[cfg(test)]
     let nonuniform_handles = ir.shader.nonuniform_handles;
     #[cfg(test)]

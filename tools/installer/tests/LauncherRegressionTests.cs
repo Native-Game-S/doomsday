@@ -2102,6 +2102,27 @@ namespace GTA6Launcher
             Assert(LauncherForm.CompareUpdateVersionStatic("33ea277", 654, null, out cmpReason) == LauncherForm.UpdateCompareResult.Invalid,
                 "upd_cmp_null_invalid", cmpReason);
 
+            // Pure numeric semantic version (0.0.1+) & legacy hash (bf4b935 seq=695) -> 0.0.1 transition
+            var remoteSemver001 = new LauncherForm.UpdateManifest { Version = "0.0.1", Seq = 720 };
+            var remoteSemver002 = new LauncherForm.UpdateManifest { Version = "0.0.2", Seq = 725 };
+            Assert(LauncherForm.CompareUpdateVersionStatic("bf4b935", 695, remoteSemver001, out cmpReason) == LauncherForm.UpdateCompareResult.UpdateAvailable,
+                "upd_cmp_legacy_bf4b935_to_semver_001", cmpReason);
+            Assert(LauncherForm.CompareUpdateVersionStatic("0.0.1", 720, remoteSemver001, out cmpReason) == LauncherForm.UpdateCompareResult.UpToDate,
+                "upd_cmp_semver_001_same_uptodate", cmpReason);
+            Assert(LauncherForm.CompareUpdateVersionStatic("0.0.1", 720, remoteSemver002, out cmpReason) == LauncherForm.UpdateCompareResult.UpdateAvailable,
+                "upd_cmp_semver_001_to_002_available", cmpReason);
+            Assert(LauncherForm.CompareUpdateVersionStatic("0.0.2", 725, remoteSemver001, out cmpReason) == LauncherForm.UpdateCompareResult.OlderThanLocal,
+                "upd_cmp_semver_002_no_downgrade_to_001", cmpReason);
+            Assert(LauncherForm.CompareUpdateVersionStatic("0.0.1", 0, remoteSemver002, out cmpReason) == LauncherForm.UpdateCompareResult.UpdateAvailable,
+                "upd_cmp_semver_fallback_no_seq_upgrades", cmpReason);
+            Assert(LauncherForm.CompareUpdateVersionStatic("0.0.2", 0, remoteSemver001, out cmpReason) == LauncherForm.UpdateCompareResult.OlderThanLocal,
+                "upd_cmp_semver_fallback_no_seq_no_downgrade", cmpReason);
+            string semMetaDir = Path.Combine(updWork, "meta_semver_test");
+            Directory.CreateDirectory(Path.Combine(semMetaDir, "scripts"));
+            File.WriteAllText(Path.Combine(semMetaDir, "scripts", "build_meta.txt"),
+                "seq=720\nversion=0.0.1\ncommit_rev=6ba3549\ncommit_ts=1798000000\n", new UTF8Encoding(false));
+            Assert(LauncherForm.ReadLocalBuildSeqStatic(semMetaDir, "0.0.1") == 720, "upd_read_local_seq_semver_with_commit_rev");
+
             // Prepare valid & tampered ZIPs for HTTP + extraction tests
             string newPkgSrc = Path.Combine(updWork, "new_pkg_src");
             PopulateSyntheticPackageDir(newPkgSrc, "new9999", 999, "NEW_PAYLOAD");

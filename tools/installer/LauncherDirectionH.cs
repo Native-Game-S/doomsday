@@ -1507,7 +1507,7 @@ namespace GTA6Launcher {
                 Foreground = FreezeBrush(ColPlat1)
             });
             titleStack.Children.Add(new TextBlock {
-                Text = "doomsday · 原生键鼠第 1 轮（免手柄可玩，与 Xbox 手柄无缝共存）+ 当前版本实测硬件口径",
+                Text = "doomsday · 全量原生键鼠（免手柄可玩，与 Xbox 手柄无缝共存）+ 当前版本实测硬件口径",
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat2),
                 Margin = new Thickness(0, 2, 0, 0)
@@ -1524,7 +1524,7 @@ namespace GTA6Launcher {
                 Margin = new Thickness(0, 12, 0, 0)
             };
             foot.Child = new TextBlock {
-                Text = "战斗/载具/过场跳过等键鼠映射将在后续轮次补齐，目前可插 Xbox 手柄无缝完成；完整说明见根目录 使用教程.txt。",
+                Text = "键鼠灵敏度、反转 Y 轴、提示图标与全部自定义改键均已并入游戏原生“设置 → 控制方案 → 键盘鼠标”；完整说明见根目录 使用教程.txt。",
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat3)
             };
@@ -1540,7 +1540,7 @@ namespace GTA6Launcher {
             leftCol.Children.Add(CreateKickerText("01 // 当前版本配置要求", 8));
             leftCol.Children.Add(CreateReqRow("操作系统", "64 位 Windows 10 2004 (19041)+ / Windows 11（推荐 Win11 22H2+，随包附带 Agility SDK，需驱动支持增强屏障）"));
             leftCol.Children.Add(CreateReqRow("处理器", "AVX2/FMA/F16C/BMI1/2/ADX/AES-NI（Intel 6 代+ / Ryzen 1000+，Zen 2+ 原生优化）"));
-            leftCol.Children.Add(CreateReqRow("显卡驱动", "AMD RX 6000/7000/9000（主线实测）；N 卡 RTX 20–50 Wave32 死锁着色器修复已合入，实机仍待验证"));
+            leftCol.Children.Add(CreateReqRow("显卡驱动", "AMD RX 6000/7000/9000（RX 9070 实测可玩）；N 卡当前仍无法正常进入游戏（可尝试但可能卡顿/花屏，修复进行中）"));
             leftCol.Children.Add(CreateReqRow("显存容量", "最低 12 GB，推荐 16 GB+（1440p 实测约 8.6–9.9 GiB；8 GB 显存低于最低配置，1440p 可能被保护性终止，建议 1080p 或更高显存显卡）"));
             leftCol.Children.Add(CreateReqRow("系统内存", "最低 16 GB（需 ≥16 GB 页面文件），强烈推荐 32 GB"));
             leftCol.Children.Add(CreateReqRow("磁盘与依赖", "转译目标盘预留 ≥ 320 GB（推荐 SSD）；零额外运行库，自动更新不触碰转译目录"));
@@ -1553,13 +1553,13 @@ namespace GTA6Launcher {
                 Padding = new Thickness(18, 0, 0, 0)
             };
             var rightCol = new StackPanel();
-            rightCol.Children.Add(CreateKickerText("02 // 原生键鼠操作表（共存手柄）", 8));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "W", "A", "S", "D" }, "步行移动 / 菜单方向"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Shift" }, "奔跑（左/右 Shift）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Space" }, "跳跃"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "移动鼠标" }, "线性视角（无死区无加速）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "V", "Shift+V" }, "切换下一视角 / 上一视角"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Esc", "P" }, "暂停菜单（菜单内返回）"));
+            rightCol.Children.Add(CreateKickerText("02 // 全量原生键鼠操作表（游戏内可改键）", 8));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "W", "A", "S", "D" }, "步行移动 / 载具驾驶 / 菜单方向"));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Shift", "Space" }, "奔跑 / 跳跃 / 载具手刹 / 长按跳播过场"));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "左键", "右键" }, "射击开火 / 瞄准（滚轮切武器、Tab 武器轮）"));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "E", "F", "R" }, "交互 / 上下车 / 换弹（H 车灯/车顶）"));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Q", "C", "V" }, "掩体 / 蹲伏 / 切换视角（M 大地图拖拽缩放）"));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Esc", "P" }, "暂停菜单（设置 → 控制方案 → 键盘鼠标改键）"));
             rightCol.Children.Add(CreateKeycapRow(new[] { "Alt", "Enter" }, "无边框全屏 ↔ 窗口切换"));
             rightCol.Children.Add(CreateKeycapRow(new[] { "F9" }, "问题标记（15 秒回放 + 截屏 + 遥测）"));
             rightCol.Children.Add(CreateKeycapRow(new[] { "F10" }, "性能监控 OSD 开关"));

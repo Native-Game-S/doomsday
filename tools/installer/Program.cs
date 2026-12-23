@@ -1568,7 +1568,7 @@ namespace GTA6Launcher {
             string note = "";
             warn = false;
             if (isNvidia) {
-                note += " | 注意：N 卡 Wave32 死锁着色器修复已合入，实机仍待验证";
+                note += " | 注意：N 卡 Wave32 死锁着色器修复已合入但当前仍无法正常进入游戏（实机待验证，可能卡顿/花屏，修复进行中）";
                 warn = true;
             }
             if (vramMb > 0 && vramMb < 11000) {
@@ -2487,6 +2487,18 @@ namespace GTA6Launcher {
             return DefaultUpdateFeedUrl;
         }
 
+        internal static bool TryParseSemVer3Static(string raw, out int major, out int minor, out int patch) {
+            major = 0; minor = 0; patch = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
+            string[] parts = s.Split('.');
+            if (parts.Length != 3) return false;
+            return int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out major)
+                && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out minor)
+                && int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out patch);
+        }
+
         internal static UpdateCompareResult CompareUpdateVersionStatic(string localVersion, int localSeq, UpdateManifest remote, out string reason) {
             reason = "";
             if (remote == null || string.IsNullOrWhiteSpace(remote.Version) || remote.Seq <= 0) {
@@ -2495,7 +2507,7 @@ namespace GTA6Launcher {
             }
             string loc = string.IsNullOrWhiteSpace(localVersion) ? "dev" : localVersion.Trim();
             if (string.Equals(loc, remote.Version, StringComparison.OrdinalIgnoreCase)) {
-                reason = "版本哈希一致";
+                reason = "版本号一致";
                 return UpdateCompareResult.UpToDate;
             }
             if (localSeq > 0) {
@@ -2513,6 +2525,22 @@ namespace GTA6Launcher {
             if (string.Equals(loc, "dev", StringComparison.OrdinalIgnoreCase)) {
                 reason = "开发版本无 build_meta，跳过自动更新";
                 return UpdateCompareResult.DevSkip;
+            }
+            int lmaj, lmin, lpat, rmaj, rmin, rpat;
+            if (TryParseSemVer3Static(loc, out lmaj, out lmin, out lpat) &&
+                TryParseSemVer3Static(remote.Version, out rmaj, out rmin, out rpat)) {
+                int cmp = lmaj != rmaj ? lmaj.CompareTo(rmaj)
+                    : (lmin != rmin ? lmin.CompareTo(rmin) : lpat.CompareTo(rpat));
+                if (cmp < 0) {
+                    reason = string.Format(CultureInfo.InvariantCulture, "语义版本 {0} -> {1}", loc, remote.Version);
+                    return UpdateCompareResult.UpdateAvailable;
+                }
+                if (cmp == 0) {
+                    reason = "版本号一致";
+                    return UpdateCompareResult.UpToDate;
+                }
+                reason = string.Format(CultureInfo.InvariantCulture, "远端版本 ({0}) 低于本地 ({1})，不回退", remote.Version, loc);
+                return UpdateCompareResult.OlderThanLocal;
             }
             reason = string.Format(CultureInfo.InvariantCulture, "旧版无 seq（{0} -> {1}, seq={2}）", loc, remote.Version, remote.Seq);
             return UpdateCompareResult.UpdateAvailable;
