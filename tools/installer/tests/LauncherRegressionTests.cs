@@ -548,13 +548,33 @@ namespace GTA6Launcher
 
             string effV; bool allowHw; int hwW, swW;
             LauncherForm.ResolveBinkHwGate("0x1002", null, 16, out effV, out allowHw, out hwW, out swW);
-            Assert(allowHw && hwW == 2 && swW == 6, "core_bink_gate_amd_0x1002");
-            LauncherForm.ResolveBinkHwGate("0x10de", null, 16, out effV, out allowHw, out hwW, out swW);
-            Assert(!allowHw && hwW == 0 && swW == 6, "core_bink_gate_nvidia_0x10de_sw_only");
-            LauncherForm.ResolveBinkHwGate("0x8086", null, 16, out effV, out allowHw, out hwW, out swW);
-            Assert(!allowHw && hwW == 0 && swW == 6, "core_bink_gate_intel_0x8086_sw_only");
-            LauncherForm.ResolveBinkHwGate("0x1002", "0x10de", 16, out effV, out allowHw, out hwW, out swW);
-            Assert(!allowHw && hwW == 0 && effV == "0x10de", "core_bink_gate_sim_override");
+            Assert(allowHw && hwW == 2 && swW == 2, "core_bink_gate_amd_0x1002_d3d12_hw");
+            LauncherForm.ResolveBinkHwGate("0x10de", null, 12, out effV, out allowHw, out hwW, out swW);
+            Assert(allowHw && hwW == 2 && swW == 2, "core_bink_gate_nvidia_0x10de_d3d12_hw");
+            LauncherForm.ResolveBinkHwGate("0x8086", null, 24, out effV, out allowHw, out hwW, out swW);
+            Assert(allowHw && hwW == 2 && swW == 3, "core_bink_gate_intel_0x8086_d3d12_hw_24t");
+            LauncherForm.ResolveBinkHwGate("0x10de", null, 6, out effV, out allowHw, out hwW, out swW);
+            Assert(allowHw && hwW == 2 && swW == 1, "core_bink_gate_low_core_sw_cap_1");
+            LauncherForm.ResolveBinkHwGate("0x1414", null, 16, out effV, out allowHw, out hwW, out swW);
+            Assert(!allowHw && hwW == 0 && swW == 2, "core_bink_gate_warp_0x1414_sw_only");
+            LauncherForm.ResolveBinkHwGate("0x10de", "off", 16, out effV, out allowHw, out hwW, out swW);
+            Assert(!allowHw && hwW == 0 && effV == "off", "core_bink_gate_sim_override_off");
+
+            string hybArgs = LauncherForm.BuildStep5BinkArgs(
+                @"X:\src\exe", @"X:\src", @"Y:\out\movies_pc", @"Y:\out\tmp", 4, 2, @"Y:\out\bink_sw_go.flag");
+            Assert(hybArgs.Contains("--hw-encoder auto") && hybArgs.Contains("--hw-workers 2")
+                && hybArgs.Contains("--sw-below-normal") && hybArgs.Contains("--sw-start-flag"),
+                "core_bink_hybrid_args_include_d3d12_auto_and_sw_below_normal");
+
+            string pStep; long pDone, pTotal, pWd, pWt;
+            Assert(LauncherForm.TryParseProgressLineStatic("@@PROGRESS step=movies done=12 total=789 work_done=142000 work_total=601518",
+                    out pStep, out pDone, out pTotal, out pWd, out pWt)
+                && pStep == "movies" && pDone == 12 && pTotal == 789 && pWd == 142000 && pWt == 601518,
+                "core_progress_parse_weighted_work_units");
+            Assert(LauncherForm.TryParseProgressLineStatic("@@PROGRESS step=rpf done=5 total=10",
+                    out pStep, out pDone, out pTotal, out pWd, out pWt)
+                && pStep == "rpf" && pDone == 5 && pTotal == 10 && pWd == 0 && pWt == 0,
+                "core_progress_parse_legacy_unweighted");
 
             string s8 = LauncherForm.BuildStep8PsoArgs(@"Y:\a", @"Y:\a\shaders.rpf", @"X:\shaders.rpf", @"X:\exe", @"Y:\emb", 64, @"P:\m.gz", @"Y:\pso_cache_w64_v6.bin", @"Y:\pso.log", 8, true);
             Assert(s8.StartsWith("--prewarm-pso ", StringComparison.Ordinal)
@@ -585,8 +605,11 @@ namespace GTA6Launcher
                     == LauncherForm.LegacyByteIdenticalRpf9CookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", "OTHER_SHA") == "OTHER_SHA"
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.AgilityOnlyRebuildRpf9CookerSha256)
-                    == LauncherForm.AgilityOnlyRebuildRpf9CookerSha256,
-                "core_rpf9_agility_rebuild_token_equivalence");
+                    == LauncherForm.AgilityOnlyRebuildRpf9CookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.D3d12HwRebuildBinkCookerSha256)
+                    == LauncherForm.LegacyByteIdenticalBinkCookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", "OTHER_BINK_SHA") == "OTHER_BINK_SHA",
+                "core_rpf9_and_bink_token_equivalence");
 
             var prewarmEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var gameEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

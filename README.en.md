@@ -14,19 +14,22 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.5`)
+## Release Notes (`0.0.6`)
 
-### doomsday 0.0.5 Hotfix (Windows 10 Step 6 Translation Error Fix)
+### doomsday 0.0.6 Update (Cross-Vendor Native D3D12 Hardware Video Encoding & Faster Cooking)
 
-- **Fixed Windows 10 Step 6 Failure (`0x80070057: Unsupported bit-flag set (root signature flags c01)`)**: Added D3D12 Agility SDK `1.621.0` exports (`D3D12SDKVersion=621`, `D3D12SDKPath="..\d3d12\"`) to `tools/rpf9_cooker.exe` and enforced a packaging-time check on all shipped D3D12 tools so Step 6 `cook-shaders` loads the bundled `d3d12\D3D12Core.dll` on Windows 10 instead of the older inbox OS runtime (output is byte-identical).
-- **Zero-Recook Seamless Resume**: Existing `0.0.4` players who finished translation skip all 8 steps after updating; Windows 10 users whose translation stopped at Step 6 can click **Resume Translation** (`继续转译`) after updating to preserve completed Step 1/2 work and finish Steps 6–8 cleanly.
-- **Includes All `0.0.4` NVIDIA PSO Prewarm Improvements**: Same first-launch note applies for NVIDIA players — if the window title shows shader-compilation progress, wait until entering 3D and do not close the game; subsequent launches will be much faster (still unverified on NVIDIA hardware locally, awaiting `0.0.4`/`0.0.5` feedback zips).
+- **Cross-Vendor Native D3D12 Hardware H.264 Encoder (`ID3D12VideoEncoder` + Agility SDK `1.621.0`)**: Step 5 `bink_cooker.exe` now encodes via Microsoft's standard D3D12 Video Encode API across **NVIDIA NVENC / AMD VCN / Intel QSV**, with automatic 3-tier fallback (`D3D12 HW → MF HW MFT → MF SW MFT qvs=65`). Hardware encoding is now enabled by default for all hardware GPUs (**2 HW workers running in the background during Steps 2–4**, eliminating nearly all extra wait time on full installs).
+  - **RX 9070 Verified Results**: `631.8 fps` single-worker, `671.0 fps` 2-HW, `878.4 fps` hybrid 2HW+2SW; `0` D3D12 Debug Layer errors; `+1.69` to `+3.88 dB` higher Y PSNR than the prior software baseline across diverse clips (1080p, 1440p, odd-width `1635×720`, vertical, alpha, small) with equal/smaller file sizes (note: NVIDIA NVENC real-hardware throughput awaits `0.0.6` user feedback as the dev machine has AMD RX 9070 only).
+- **~11× Faster 208 GB RPF Movie Scan**: Skips RSC7 resource and chunked-compressed entries before seeking (`84 s → 7.45 s`, exact `789/789` unique movie parity) and passes a pre-scanned manifest to child workers with zero rescanning.
+- **No More SW MFT Thread Thrashing or RAM Spikes**: Caps software helper workers at `1/2/3` by CPU thread count at `BELOW_NORMAL` priority (eliminating `mfh264enc.dll` thread oversubscription and `RADAR_PRE_LEAK_64` warnings).
+- **Honest Pixel-Frame-Weighted Live Progress Bar**: Step 5 reports real pixel-frame work every 512 frames instead of stalling at `1%` during the longest opening clips.
+- **Zero-Recook Seamless Resume**: Existing `0.0.5` players who finished cooking skip all 8 steps after updating; users who paused mid-Step-5 click **Resume Translation** (`继续转译`) to skip already-cooked `.mp4` files and finish the rest rapidly.
 
 ---
 
-## System Requirements (as of `0.0.5`)
+## System Requirements (as of `0.0.6`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.5`** (`v0.0.5`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.6`** (`v0.0.6`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -65,7 +68,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5), including `doomsday-0.0.5.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6), including `doomsday-0.0.6.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).

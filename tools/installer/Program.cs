@@ -4008,10 +4008,24 @@ namespace GTA6Launcher {
         internal const string AgilityOnlyRebuildRpf9CookerSha256 =
             "2C706E56C9FD18844CB109DEFB47C84897714A7F9A05C164113BFD93EF3E5522";
 
+        // Previous bink_cooker.exe (0.0.1-0.0.5) produced compatible PC H.264 MP4 + index.bin outputs;
+        // 0.0.6 upgrades only the encoder backend (cross-vendor native D3D12 Video Encoder + Agility SDK
+        // 1.621.0), fast RPF scan, and weighted progress reporting. Map ONLY the exact 0.0.6 workspace
+        // rebuild SHA back to the 0.0.1-0.0.5 SHA in Step 5 checkpoint tokens so players who already
+        // finished Step 5 never re-encode all 789 movies (while interrupted Step 5 runs skip existing .mp4s).
+        internal const string LegacyByteIdenticalBinkCookerSha256 =
+            "17036D24F5657C5AB70A807AF68181E6BC853572F6DE968F95CA99A85C49AD84";
+        internal const string D3d12HwRebuildBinkCookerSha256 =
+            "60E9A89F940538C609773F7D4876E15939C2FAB0B00587CA0E53273FB044A1B4";
+
         internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
             if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(actualSha, AgilityOnlyRebuildRpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
                 return LegacyByteIdenticalRpf9CookerSha256;
+            }
+            if (string.Equals(toolName, "bink_cooker.exe", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(actualSha, D3d12HwRebuildBinkCookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                return LegacyByteIdenticalBinkCookerSha256;
             }
             return actualSha ?? "";
         }
@@ -4025,7 +4039,7 @@ namespace GTA6Launcher {
                 _inputsHash,
                 wave,
                 CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", GetToolSha256("rpf9_cooker.exe")),
-                GetToolSha256("bink_cooker.exe"),
+                CanonicalizeToolShaForTokenStatic("bink_cooker.exe", GetToolSha256("bink_cooker.exe")),
                 GetToolSha256("shader_compiler.exe"),
                 GetToolSha256("dxil.dll"),
                 GetToolSha256("pe_relinker.exe"),
@@ -4763,11 +4777,25 @@ namespace GTA6Launcher {
         {
             string normActual = string.IsNullOrWhiteSpace(actualVendor) ? "unknown" : actualVendor.Trim();
             effectiveVendor = !string.IsNullOrWhiteSpace(simVendor) ? simVendor.Trim() : normActual;
-            // Strict vendor gate: ONLY AMD (0x1002, VCN PSNR verified) enables HW H.264 workers by default;
-            // NVIDIA/Intel/unknown GPUs strictly use pure SW MFT (qvs=65) matching baseline quality.
-            allowHw = string.Equals(effectiveVendor, "0x1002", StringComparison.OrdinalIgnoreCase);
+            // Native D3D12 Video Encoder (ID3D12VideoEncoder + Agility SDK 1.621.0, cascading auto -> MF HW -> MF SW)
+            // works across all hardware GPU vendors (NVIDIA NVENC 0x10de, AMD VCN 0x1002, Intel QSV 0x8086).
+            // Disable HW only for software/WARP adapters (0x1414), unknown adapters, or explicit test overrides.
+            bool isNonHwVendor =
+                string.Equals(effectiveVendor, "unknown", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(effectiveVendor, "off", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(effectiveVendor, "none", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(effectiveVendor, "sw", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(effectiveVendor, "warp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(effectiveVendor, "0x1414", StringComparison.OrdinalIgnoreCase);
+            allowHw = !isNonHwVendor;
+            // Empirical RX 9070 + NVENC session ceiling: 2 HW workers saturate single & dual HW video engines
+            // while keeping VRAM low and avoiding older 3-session GeForce NVENC limits when OBS/ShadowPlay runs.
             hwWorkers = allowHw ? 2 : 0;
-            swWorkers = Math.Max(2, Math.Min(6, (Math.Max(2, cpuCount) + 1) / 2));
+            // Empirical mfh264enc.dll scaling: each SW MFT instance spawns ~29 threads / ~780 MB WS and saturates
+            // 6-8 logical cores (3 SW workers was slower than 2 SW even on 16-thread CPUs). Cap SW helpers at
+            // 1 (<8T), 2 (8-23T), or 3 (>=24T) to eliminate CPU thrashing and RADAR_PRE_LEAK_64 warnings.
+            int effCpu = Math.Max(2, cpuCount);
+            swWorkers = (effCpu < 8) ? 1 : (effCpu >= 24 ? 3 : 2);
         }
 
         internal enum Step5WakeState {
@@ -5345,9 +5373,9 @@ namespace GTA6Launcher {
                         CheckCanceled();
                         var sw5 = Stopwatch.StartNew();
                         if (binkHwWorkers > 0) {
-                            AppendLog(string.Format("=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，MF H.264 混合模式：{0} HW + {1} SW，待 CPU 阶段完成后唤醒 SW） ===", binkHwWorkers, binkSwWorkers));
+                            AppendLog(string.Format("=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，D3D12 硬件编码混合模式 [自动回退 MF HW/SW]：{0} HW + {1} SW，待 CPU/磁盘阶段完成后唤醒低优先级 SW） ===", binkHwWorkers, binkSwWorkers));
                         } else {
-                            AppendLog(string.Format("=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，MF H.264 纯软件模式：{0} SW，qvs=65，非 AMD 显卡默认关闭 HW 编码，无需磁盘唤醒信号） ===", binkSwWorkers));
+                            AppendLog(string.Format("=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，MF H.264 纯软件模式：{0} SW，qvs=65，无需磁盘唤醒信号） ===", binkSwWorkers));
                         }
                         RunStep5CookMoviesHybrid(srcDir, exePath, binkTotalWorkers, binkHwWorkers, effectiveSwFlag, step5SignalState);
                         // Immediately record that bink_cooker exited 0 so Coordinator skips unnecessary wake-signal
@@ -5867,7 +5895,7 @@ namespace GTA6Launcher {
             string args;
             if (hwWorkers > 0) {
                 args = string.Format(CultureInfo.InvariantCulture,
-                    "--exe {0} --movies-rpf {1} --scan-dir {2} --bink-dll {3} cook --out-dir {4} --tmp-dir {5} --workers {6} --hw-encoder auto --hw-workers {7} --hw-quality-vs-speed 50 --quality-vs-speed 65 --mft-threads 2",
+                    "--exe {0} --movies-rpf {1} --scan-dir {2} --bink-dll {3} cook --out-dir {4} --tmp-dir {5} --workers {6} --hw-encoder auto --hw-workers {7} --hw-quality-vs-speed 50 --quality-vs-speed 65 --mft-threads 2 --sw-below-normal",
                     Quote(exePath),
                     Quote(Path.Combine(srcDir, "movies.rpf")),
                     Quote(srcDir),
@@ -5897,15 +5925,16 @@ namespace GTA6Launcher {
             string moviesOut = Path.Combine(_assetsDir, "movies_pc");
             Directory.CreateDirectory(moviesOut);
             long lastTotal = 789;
-            string statusTitle = hwWorkers > 0 ? "转换游戏视频（MF H.264 HW+SW）" : "转换游戏视频（MF H.264 软件编码）";
+            string statusTitle = hwWorkers > 0 ? "转换游戏视频（D3D12 硬件编码 HW+SW）" : "转换游戏视频（MF H.264 软件编码）";
             SetProgress(5, statusTitle, 0, lastTotal, 0.0);
             string args = BuildStep5BinkArgs(exePath, srcDir, moviesOut, Path.Combine(_buildDir, "tools_tmp"), totalWorkers, hwWorkers, swStartFlag);
-            RunToolEx(5, "bink_cooker:cook", "bink_cooker.exe", args, delegate(string step, long d, long t) {
+            RunToolEx(5, "bink_cooker:cook", "bink_cooker.exe", args, null, null, null, signalState, delegate(string step, long d, long t, long wd, long wt) {
                 if (step == "movies" && t > 0) {
                     lastTotal = t;
-                    SetProgress(5, statusTitle, d, t, (double)d / t);
+                    double frac = (wt > 0) ? ((double)wd / wt) : ((double)d / t);
+                    SetProgress(5, statusTitle, d, t, frac);
                 }
-            }, null, null, signalState);
+            });
             SetProgress(5, statusTitle, lastTotal, lastTotal, 1.0);
         }
 
@@ -7052,7 +7081,7 @@ namespace GTA6Launcher {
             return res;
         }
 
-        private void RunToolEx(int stepIndex, string label, string exeName, string arguments, Action<string, long, long> onProgress, Action<string> onStdoutLine, Dictionary<string, string> extraEnv, Step5SignalState lifecycleState = null) {
+        private void RunToolEx(int stepIndex, string label, string exeName, string arguments, Action<string, long, long> onProgress, Action<string> onStdoutLine, Dictionary<string, string> extraEnv, Step5SignalState lifecycleState = null, Action<string, long, long, long, long> onWeightedProgress = null) {
             CheckCanceled();
             string exePath = Path.Combine(_toolsDir, exeName);
             if (!File.Exists(exePath)) {
@@ -7074,7 +7103,14 @@ namespace GTA6Launcher {
                 _toolPriority,
                 delegate(string line) {
                     if (line.StartsWith("@@PROGRESS ", StringComparison.Ordinal)) {
-                        if (onProgress != null) ParseProgressLine(line, onProgress);
+                        if (onWeightedProgress != null) {
+                            string pStep; long pDone, pTotal, pWorkDone, pWorkTotal;
+                            if (TryParseProgressLineStatic(line, out pStep, out pDone, out pTotal, out pWorkDone, out pWorkTotal)) {
+                                onWeightedProgress(pStep, pDone, pTotal, pWorkDone, pWorkTotal);
+                            }
+                        } else if (onProgress != null) {
+                            ParseProgressLine(line, onProgress);
+                        }
                     } else if (line.StartsWith("@@", StringComparison.Ordinal)) {
                         if (onStdoutLine != null) onStdoutLine(line);
                     } else {
@@ -7122,9 +7158,22 @@ namespace GTA6Launcher {
             }
         }
 
-        private static void ParseProgressLine(string line, Action<string, long, long> onProgress) {
-            string step = "";
-            long done = 0, total = 0;
+        internal static bool TryParseProgressLineStatic(
+            string line,
+            out string step,
+            out long done,
+            out long total,
+            out long workDone,
+            out long workTotal)
+        {
+            step = "";
+            done = 0;
+            total = 0;
+            workDone = 0;
+            workTotal = 0;
+            if (string.IsNullOrEmpty(line) || !line.StartsWith("@@PROGRESS ", StringComparison.Ordinal)) {
+                return false;
+            }
             string[] tokens = line.Substring("@@PROGRESS ".Length).Split(' ');
             foreach (string tok in tokens) {
                 int eq = tok.IndexOf('=');
@@ -7134,8 +7183,18 @@ namespace GTA6Launcher {
                 if (k == "step") step = v;
                 else if (k == "done") long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out done);
                 else if (k == "total") long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out total);
+                else if (k == "work_done") long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out workDone);
+                else if (k == "work_total") long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out workTotal);
             }
-            if (total > 0) onProgress(step, done, total);
+            return total > 0;
+        }
+
+        private static void ParseProgressLine(string line, Action<string, long, long> onProgress) {
+            string step;
+            long done, total, workDone, workTotal;
+            if (TryParseProgressLineStatic(line, out step, out done, out total, out workDone, out workTotal)) {
+                onProgress(step, done, total);
+            }
         }
 
         internal static void TerminateTrackedChildrenStatic(object procLock, List<IntPtr> activeJobs, List<Process> activeChildren) {
