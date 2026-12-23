@@ -581,6 +581,13 @@ namespace GTA6Launcher
                 && LauncherForm.ComputePsoThreadsStatic(12, 0UL) == 6,
                 "core_step8_ram_adaptive_pso_threads");
 
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.AgilityOnlyRebuildRpf9CookerSha256)
+                    == LauncherForm.LegacyByteIdenticalRpf9CookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", "OTHER_SHA") == "OTHER_SHA"
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.AgilityOnlyRebuildRpf9CookerSha256)
+                    == LauncherForm.AgilityOnlyRebuildRpf9CookerSha256,
+                "core_rpf9_agility_rebuild_token_equivalence");
+
             var prewarmEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var gameEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { prewarmEnv[k] = v; }, @"Y:\a", @"Y:\b", true, "1920x1080", 0.07, false, @"Y:\sess");

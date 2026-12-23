@@ -14,23 +14,19 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.4`)
+## Release Notes (`0.0.5`)
 
-### doomsday 0.0.4 Release Announcement
+### doomsday 0.0.5 Hotfix (Windows 10 Step 6 Translation Error Fix)
 
-> **First-Launch Note for NVIDIA Players**: After updating, the launcher automatically skips Steps 1–7 and re-runs only Step 8 (PSO prewarming + a 3–10 s standalone cache self-check). **On your first launch into the game, if the window title shows `"正在编译着色器 (x 条)"` ("Compiling shaders"), please wait until you enter the 3D world and do NOT close the game**; once you enter 3D and exit normally, subsequent launches will be much faster.
-
-- **Cross-Process PSO Prewarm Reuse Fixes & Automatic Standalone Self-Check (Zero Quality Downgrade)**: Reworked Step 8 prewarm teardown to release `ID3D12Device` cleanly to zero refs so driver background threads drain and flush to disk, added a post-serialize hot-set `Load*Pipeline` reload pass, aligned the prewarm device with gameplay (8 queues: 2 Direct + 4 Compute + 2 Copy, 1M view + 2,048 sampler heaps, read-only DXR prebuild probe), moved the empirical 2,097-entry boot+3D hot set to the end of prewarming, and added the 2 missing `db=1` depth-bounds Gfx PSOs (`gfx_pso_manifest.tsv.gz` now `106,566` rows). After Step 8, the launcher automatically spawns an isolated standalone `--prewarm-selfcheck` child process (120 samples, ~3–10 s) and bundles its verdict into exported feedback logs.
-- **In-Process Parallel Hot-Set Prewarming**: Enabled by default on hardware GPUs (off on WARP); during the loading screen, 2–4 RAM-adaptive background workers preload the 2,097-entry 3D hot set on the game's own D3D12 device (pausing automatically when available RAM `< 1.5 GiB` or memory pressure is High). Measured on AMD RX 9070 (2560×1440 1:1): foreground `Load*Pipeline` calls before `WORLD_ANCHOR` dropped **91.2%** (`1,436 → 127`, `419.9 → 34.2 ms`), full-session foreground loads dropped **84.2%** (`2,128 → 336`, `≥20 ms` hits `2 → 0`), with zero steady-state framerate regression.
-- **First-Compile Loading Watchdog Companion (Companion Only — Not a Fix)**: While foreground shader compilation is actively making progress during loading (and GPU queues remain healthy), the loading timer refreshes on each completed PSO up to a 180 s overall cap so first-time compilation can finish and persist to the driver cache (3 s GPU fence stall, 3 s Present stall, and `DeviceRemoved` hard rules are unchanged); the window title displays live shader-compile progress.
-- **5 Engineering & Stability Fixes**: Resolved the low-RAM circuit-breaker race (preventing `0xC0000409` / 0 B dumps) with pagefile-aware physical RAM thresholds; auto-clamped Step 8 prewarm thread counts by available physical RAM; excluded one-time pipeline-library open latency from the first PSO's timing; skipped redundant full ~700 MiB pipeline-library rewrites on bounded exit when only tiny cheap dirty entries exist (plus stale `.bin.tmp` cleanup); and hardened pipeline-library exit release ordering.
-- **Honest Verification Notice**: Because the development machine has no NVIDIA GPU, this release is verified via unit tests, Wave32 WARP 75 s Debug+GBV, and AMD RX 9070 hardware. **Whether NVIDIA GPUs reuse the prewarmed cache and how first-time 3D entry behaves will be determined automatically from `0.0.4` RTX 4070 / 4070 SUPER feedback zips.** Upgrade via **Check for Updates / Restart to Update** and share **Export Logs** if you hit issues (never upload original game files, saves, or `.bin` caches).
+- **Fixed Windows 10 Step 6 Failure (`0x80070057: Unsupported bit-flag set (root signature flags c01)`)**: Added D3D12 Agility SDK `1.621.0` exports (`D3D12SDKVersion=621`, `D3D12SDKPath="..\d3d12\"`) to `tools/rpf9_cooker.exe` and enforced a packaging-time check on all shipped D3D12 tools so Step 6 `cook-shaders` loads the bundled `d3d12\D3D12Core.dll` on Windows 10 instead of the older inbox OS runtime (output is byte-identical).
+- **Zero-Recook Seamless Resume**: Existing `0.0.4` players who finished translation skip all 8 steps after updating; Windows 10 users whose translation stopped at Step 6 can click **Resume Translation** (`继续转译`) after updating to preserve completed Step 1/2 work and finish Steps 6–8 cleanly.
+- **Includes All `0.0.4` NVIDIA PSO Prewarm Improvements**: Same first-launch note applies for NVIDIA players — if the window title shows shader-compilation progress, wait until entering 3D and do not close the game; subsequent launches will be much faster (still unverified on NVIDIA hardware locally, awaiting `0.0.4`/`0.0.5` feedback zips).
 
 ---
 
-## System Requirements (as of `0.0.4`)
+## System Requirements (as of `0.0.5`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.4`** (`v0.0.4`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.5`** (`v0.0.5`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -69,7 +65,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4), including `doomsday-0.0.4.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5), including `doomsday-0.0.5.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -186,7 +182,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.1` (`seq=723`, [`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)) | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | Added 4K `>65535` dispatch folding, 9-bit `tileY` widening, and fixed `lane_pairs.rs` Wave32 `apply_ei_fold` invocation (4K bottom bright-spot & dispatch fixes). |
 | `doomsday-0.0.2` (`seq=730`, [`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Added 16-bit integer typed-buffer lowering (`typed_int.rs`), Wave32 PS `nonUniformIndex` & `LKI-05` gating, Wave32 `v_rcp_f32` IEEE refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding. |
 | `doomsday-0.0.3` (`seq=735`, [`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| **`doomsday-0.0.4`** (`seq=740`, [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `doomsday-0.0.4` (`seq=740`, [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| **`doomsday-0.0.5`** (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 
 ---
 

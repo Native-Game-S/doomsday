@@ -3997,6 +3997,25 @@ namespace GTA6Launcher {
             }
         }
 
+        // Previous rpf9_cooker.exe (0.0.1-0.0.4) produced byte-identical RPF9/TTPF/G6RG/G6PR outputs
+        // and differed only in lacking D3D12 Agility SDK PE exports (D3D12SDKVersion/D3D12SDKPath),
+        // which caused Windows 10 inbox D3D12Core.dll to reject SM 6.6 root signature flags 0xc01 in Step 6.
+        // Map ONLY the exact 0.0.5 Agility-SDK-only rebuild SHA back to the 0.0.1-0.0.4 SHA in step
+        // checkpoint tokens so existing users never re-cook ~250 GB of unchanged assets (while any
+        // future functional change to rpf9_cooker.exe produces a different SHA and properly invalidates).
+        internal const string LegacyByteIdenticalRpf9CookerSha256 =
+            "6A9055E4B104C1720DE24E192C03DDDF80C8C432D2A1FDC5984235AD88C38EB1";
+        internal const string AgilityOnlyRebuildRpf9CookerSha256 =
+            "2C706E56C9FD18844CB109DEFB47C84897714A7F9A05C164113BFD93EF3E5522";
+
+        internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
+            if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(actualSha, AgilityOnlyRebuildRpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                return LegacyByteIdenticalRpf9CookerSha256;
+            }
+            return actualSha ?? "";
+        }
+
         private string GetStepToken(int step) {
             int wave = (_adapter != null && _adapter.Wave > 0) ? _adapter.Wave : 32;
             string adId = _adapter != null ? _adapter.AdapterId : "";
@@ -4005,7 +4024,7 @@ namespace GTA6Launcher {
                 step,
                 _inputsHash,
                 wave,
-                GetToolSha256("rpf9_cooker.exe"),
+                CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", GetToolSha256("rpf9_cooker.exe")),
                 GetToolSha256("bink_cooker.exe"),
                 GetToolSha256("shader_compiler.exe"),
                 GetToolSha256("dxil.dll"),

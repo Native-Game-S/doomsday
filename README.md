@@ -14,23 +14,19 @@
 
 ---
 
-## 更新公告（`0.0.4`）
+## 更新公告（`0.0.5`）
 
-### doomsday 0.0.4 更新公告
+### doomsday 0.0.5 热修公告（修复 Windows 10 第 6 步转译报错）
 
-> **给 NVIDIA 玩家的首次启动提示**：更新后启动器会自动跳过前 7 步、仅重跑一次第 8 步预热与 3–10 秒独立缓存自检。**首次进游戏若窗口标题显示「正在编译着色器（x 条）」，请耐心等到进入 3D、不要中途关闭**；进 3D 并正常退出后，后续启动会快很多。
-
-- **着色器预热跨进程复用修复与自动独立自检（零画质降级）**：重整 Step 8 预热退出流程（同步释放 D3D12 设备至零引用让驱动后台线程排空并落盘 + 落盘后热集重载）、对齐游戏设备环境（8 队列 / 1M 视图堆 + 2,048 采样器堆 / 只读 DXR 探针）、将首帧与 3D 实测 2,097 条热集放到全量末尾编译并补录 2 条缺失的 `db=1` 深度边界管线（清单扩至 106,566 行）；Step 8 结束后自动拉起独立子进程执行 `--prewarm-selfcheck`（120 条抽样，约 3–10 秒，结果自动并入反馈包）判定驱动缓存复用状态。
-- **进程内并行热集预热**：真卡默认开启，游戏加载界面由自身设备以 RAM 自适应 2–4 线程并行预加载 3D 热集（可用物理内存 `<1.5 GiB` 或高压时自动暂停），大幅减少首次进 3D 时的单线程阻塞；RX 9070 1440p 1:1 实测锚点前前台 PSO 加载减少 **91.2%**（`1,436 → 127` 条，`419.9 → 34.2 ms`）、全程减少 **84.2%**（`2,128 → 336` 条，`>=20ms` 归零）、稳态帧耗时无退化。
-- **首次编译加载看门狗配套（非修复主体，仅配合让首次编译跑完落盘）**：加载期检测到前台着色器编译持续推进时以最后完成时间刷新计时（保留 180 秒总上限，3 秒 GPU 队列停滞 / Present / 设备移除硬保护不变），窗口标题实时提示「正在编译着色器（x 条）」。
-- **5 项稳定性与体验工程修复**：统一低内存并发熔断避免 `0xC0000409` / 0 B 转储并优化分页文件充裕时的物理内存阈值；Step 8 按可用物理内存自动收紧默认预热线程数防爆内存；修正首条管线把开库时间误算为编译耗时；退场跳过 700 MiB 管线库无效全量重写并清理 `.bin.tmp`；加固退出管线库释放顺序。
-- **诚实声明**：开发机无 NVIDIA 真卡，本版已完成全量单测、Wave32 WARP 75s Debug+GBV 与 AMD RX 9070 实测验证；**NVIDIA 显卡是否吃上预热缓存及首次进 3D 实效仍待 `0.0.4` 的 4070S / 4070 反馈包自动判定**。请直接在启动器点「检查更新 / 重启更新」升级，欢迎游玩或异常后点击「导出日志」发回（切勿上传游戏原件、存档或 `.bin` 缓存）。
+- **修复 Windows 10 第 6 步转译失败（`0x80070057: Unsupported bit-flag set (root signature flags c01)`）**：为 `tools/rpf9_cooker.exe` 补齐随包 D3D12 Agility SDK `1.621.0` 导出（`D3D12SDKVersion=621` / `D3D12SDKPath="..\d3d12\"`）并在打包期强制校验全部导入 `d3d12.dll` 的工具，解决 Windows 10 上第 6 步 `cook-shaders` 回退加载系统旧版 `System32\D3D12Core.dll` 导致连续转译失败的问题（产出与旧版逐字节一致）。
+- **零重转译无缝续跑**：已转译完成的 `0.0.4` 用户升级 `0.0.5` 后跳过全部 8 步直接可玩；此前在 Windows 10 第 6 步报错中断的用户升级后点「继续转译」即可保留已完成的第 1/2 步进度并正常跑完第 6–8 步。
+- **包含 `0.0.4` 全部 N 卡 PSO 预热改进与首次启动提示**：更新后首次进游戏若窗口标题显示「正在编译着色器（x 条）」请耐心等到进入 3D 不要中途关闭，正常退出后下次启动会快很多（本机无 NVIDIA 真卡，实效仍待 `0.0.4`/`0.0.5` N 卡反馈包自动判定）。
 
 ---
 
-## 配置要求（以 `0.0.4` 时点为准）
+## 配置要求（以 `0.0.5` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.4`**（tag `v0.0.4`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.5`**（tag `v0.0.5`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
@@ -69,7 +65,7 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)，含 `doomsday-0.0.4.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)，含 `doomsday-0.0.5.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
 2. 双击 `doomsday启动器.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
@@ -186,7 +182,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.1`（`seq=723`，[`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)） | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | 补全 4K `>65535` 派发折叠、`tileY` 9-bit 位宽扩宽并修复 `lane_pairs.rs` Wave32 漏调 `apply_ei_fold`（修复 4K 底部光斑与 4K 派发）。 |
 | `doomsday-0.0.2`（`seq=730`，[`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | 新增 16-bit 整数类型化缓冲通道（`typed_int.rs`）、Wave32 PS `nonUniformIndex` 与跨半波 `LKI-05` 门控、Wave32 `v_rcp_f32` IEEE 精度增强、`ds_swizzle_b32` 失活 lane 归零与 Wave32 冗余 `waveReadLaneFirst` 折叠。 |
 | `doomsday-0.0.3`（`seq=735`，[`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
-| **`doomsday-0.0.4`**（`seq=740`，[`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `doomsday-0.0.4`（`seq=740`，[`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| **`doomsday-0.0.5`**（`seq=743`，[`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
 
 ---
 
