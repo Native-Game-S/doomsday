@@ -14,22 +14,23 @@
 
 ---
 
-## 更新公告（`0.0.3`）
+## 更新公告（`0.0.4`）
 
-### doomsday 0.0.3 更新公告
+### doomsday 0.0.4 更新公告
 
-- **大幅优化纯原生显存与内存释放及加载机制（零画质降级）**：新增 4 KiB 小纹理池与更细粒度的纹理（16 MiB 双分级）/ 稀疏瓦片（8 MiB）/ 缓冲（16 MiB 三类隔离）/ 光追 RTAS（16 MiB）池、光追几何侧车随 BLAS 淘汰同步释放、稀疏流送纹理后台释放冗余 CPU 页、加快命令分配器轮换并按实时显存/内存压力动态收缩空闲池；RX 9070 1440p 最高画质 1:1 实测稳态显存再降约 1.6–1.8 GiB（开场 ~6.7 GiB / 植被 ~7.0 GiB / 驾驶 ~7.1 GiB / 市中心 ~7.7 GiB）、跨区卸载与 10 分钟连续跨区打破单调只增（峰后真实回落 0.5–0.76 GiB）、物理内存稳态压至 ~7.8–9.5 GiB。
-- **修复部分场景按键无反应问题**：补全公寓检查箱子/物品、部分脚本与小游戏等缺失情境动作及脚本摇杆轴，并修复固定镜头交互场景（看电视/近距离检查）因轨道相机停步被误判为局内暂停菜单锁死按键的问题。
-- **修复看电视等场景默认长按 `Esc` 退出与暂停菜单冲突**：3D 场景中长按 `Esc`（≥ 0.25 s）仅触发退出/取消动作、不弹暂停菜单，短按 `Esc` 松手正常开关暂停菜单（关菜单松手不重开）；`Backspace` 亦可直接用于退出。
-- **F9 标记与「导出日志」新增内存/显存细账**：按 `F9` 标记时自动记录 `mem_ledger.txt` 并随启动器「导出日志」打包，便于排查显存占用与掉帧问题。
-- **诚实提醒**：本版坚持零画质降级，**8 GB 显存低于 12 GB 最低配置**，在 1440p 最高画质市中心/跨区场景仍超预算约 0.6–1.4 GiB（可尝试改选 1080p 或按 `F9` 反馈）；NVIDIA 显卡适配仍待 N 卡玩家实机反馈确认。
-- **升级方式**：`0.0.2` 用户在启动器点「检查更新 / 重启更新」或下载整包覆盖启动器目录即可升级，仅更新运行库与启动器，**无需重新转译贴图/视频/着色器或重跑 PSO 预热**即可直接开玩（存档与偏好保留；反馈切勿上传游戏原件或存档）。
+> **给 NVIDIA 玩家的首次启动提示**：更新后启动器会自动跳过前 7 步、仅重跑一次第 8 步预热与 3–10 秒独立缓存自检。**首次进游戏若窗口标题显示「正在编译着色器（x 条）」，请耐心等到进入 3D、不要中途关闭**；进 3D 并正常退出后，后续启动会快很多。
+
+- **着色器预热跨进程复用修复与自动独立自检（零画质降级）**：重整 Step 8 预热退出流程（同步释放 D3D12 设备至零引用让驱动后台线程排空并落盘 + 落盘后热集重载）、对齐游戏设备环境（8 队列 / 1M 视图堆 + 2,048 采样器堆 / 只读 DXR 探针）、将首帧与 3D 实测 2,097 条热集放到全量末尾编译并补录 2 条缺失的 `db=1` 深度边界管线（清单扩至 106,566 行）；Step 8 结束后自动拉起独立子进程执行 `--prewarm-selfcheck`（120 条抽样，约 3–10 秒，结果自动并入反馈包）判定驱动缓存复用状态。
+- **进程内并行热集预热**：真卡默认开启，游戏加载界面由自身设备以 RAM 自适应 2–4 线程并行预加载 3D 热集（可用物理内存 `<1.5 GiB` 或高压时自动暂停），大幅减少首次进 3D 时的单线程阻塞；RX 9070 1440p 1:1 实测锚点前前台 PSO 加载减少 **91.2%**（`1,436 → 127` 条，`419.9 → 34.2 ms`）、全程减少 **84.2%**（`2,128 → 336` 条，`>=20ms` 归零）、稳态帧耗时无退化。
+- **首次编译加载看门狗配套（非修复主体，仅配合让首次编译跑完落盘）**：加载期检测到前台着色器编译持续推进时以最后完成时间刷新计时（保留 180 秒总上限，3 秒 GPU 队列停滞 / Present / 设备移除硬保护不变），窗口标题实时提示「正在编译着色器（x 条）」。
+- **5 项稳定性与体验工程修复**：统一低内存并发熔断避免 `0xC0000409` / 0 B 转储并优化分页文件充裕时的物理内存阈值；Step 8 按可用物理内存自动收紧默认预热线程数防爆内存；修正首条管线把开库时间误算为编译耗时；退场跳过 700 MiB 管线库无效全量重写并清理 `.bin.tmp`；加固退出管线库释放顺序。
+- **诚实声明**：开发机无 NVIDIA 真卡，本版已完成全量单测、Wave32 WARP 75s Debug+GBV 与 AMD RX 9070 实测验证；**NVIDIA 显卡是否吃上预热缓存及首次进 3D 实效仍待 `0.0.4` 的 4070S / 4070 反馈包自动判定**。请直接在启动器点「检查更新 / 重启更新」升级，欢迎游玩或异常后点击「导出日志」发回（切勿上传游戏原件、存档或 `.bin` 缓存）。
 
 ---
 
-## 配置要求（以 `0.0.3` 时点为准）
+## 配置要求（以 `0.0.4` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.3`**（tag `v0.0.3`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.4`**（tag `v0.0.4`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
@@ -53,10 +54,10 @@
   - **8 GB 显存显卡（例如 RX 9060 XT 8 GB）仍低于最低配置、尚未完全适配**：在 1440p 默认最高画质下的市中心与跨区卸载场景仍超出本地显存预算约 **0.6–1.4 GiB**，溢出至系统共享内存/页面文件可能导致卡顿或被内存保护终止退出（`0xDEAD0001`）。本程序不会自动降质；8 GB 显存用户可尝试在启动器下拉框改选 1080p，并通过 `F9` 回传 `mem_ledger.txt` 协助评估。
 - **内存要求**：`0.0.3` 3D 稳态物理内存已压至约 **7.8–9.5 GiB**（10 分钟多区末态约 **10.4 GiB**），虚拟内存提交稳态约 **17.6–20.0 GiB**（10 分钟峰值约 **24.7 GiB**）。**最低 16 GB、推荐 32 GB+**（16 GB 内存用户请确保系统页面文件 ≥ 16 GB 并关闭浏览器等高内存占用程序）。
 
-### 2. NVIDIA 显卡（适配中：尚未完成实机验证，不保证可用）
+### 2. NVIDIA 显卡（适配中：待 `0.0.4` 实机反馈验证，不保证可用）
 
-- **当前状态**：在 **`0.0.2`** 时点，部分 NVIDIA 显卡（如 RTX 4070）反馈已可进入 3D 世界，但仍存在画面异常与性能问题；不同型号或驱动下亦可能仍出现加载超时或数秒级卡顿。
-- **`0.0.2` 已合入改动与未验证声明**：本版本合入针对 RTX 4070 反馈的角色说话不张嘴、人物小黑块/区块异常的离线着色器与描述符修复、720p/30fps 轻量 F9 回放录屏、显存自适应光追缓存，以及 F9/持续低帧自动显卡耗时快照。但因开发机无 NVIDIA 真卡，**所有 N 卡画面与性能修复均尚未在 NVIDIA 真卡上验证，实际效果须待 N 卡玩家升级后实测确认**。
+- **当前状态**：在 **`0.0.4`** 中已针对 RTX 4070 / 4070 SUPER 反馈的“预热驱动缓存跨进程未复用导致首次进 3D 重编超时”落地预热干净释放 / 设备对齐 / 热集尾编、Step 8 后自动独立子进程缓存自检、进程内并行热集预热与编译进度看门狗配套；**更新后首次进游戏若标题显示「正在编译着色器（x 条）」请耐心等到进入 3D、不要中途关闭**，正常退出后再次启动会明显变快。
+- **未验证声明**：因开发机无 NVIDIA 真卡，**所有 N 卡缓存复用、画面与性能修复均尚未在 NVIDIA 真卡上实测，实际效果待 `0.0.4` 反馈包自动判定**。
 - **自行测试风险提示**：如果你使用 GeForce RTX 20 / 30 / 40 / 50 系列（驱动 ≥ 531.18）并愿意升级体验与反馈，可自行测试，但**明确不保证可用或流畅**，过程中仍可能出现**花屏、显示错误、黑屏、数秒级卡顿/冻结、加载超时或闪退**。
 - **进展与反馈**：游玩中遇到异常或明显掉帧直接按 `F9`，退出后在启动器点「导出日志」，欢迎在 [Issues](https://github.com/Native-Game-S/doomsday/issues) 提交反馈包协助定位（反馈日志可能包含本机路径与内存片段，公开上传前请先自检隐私，**切勿上传任何游戏原件、存档、PSO 缓存或已转译资产**）。
 
@@ -68,7 +69,7 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)，含 `doomsday-0.0.3.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)，含 `doomsday-0.0.4.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
 2. 双击 `doomsday启动器.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
@@ -183,7 +184,9 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-fe9eb24`（`seq=685`） | `46607B6FF56F8969FFECB02117633AD4A8AC22AD214A0EFA1B9F75A809802140` | [`shader-compiler-ff93564`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-ff93564) | 合入 Wave32 通用 lane-pair 降级与 barrier 前 early-out 剥离（`lane_pairs.rs`、`wave32_audit.rs`、`wave32_equiv_tests.rs`）。 |
 | `doomsday-bf4b935`（`seq=695`） | `8093F9530B85E85533F7F3C5E4F4D1048E6DC5C8B8D842C160FBB2EADC8074BD` | [`shader-compiler-56d553e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-56d553e) | 新增 `ei_fold::ProducerMeshTessCalcChunkOffsets` 修复间接 `DispatchMesh` 参数 `(X,0,0) -> (X,1,1)`（修复岩石与地面发黑）。 |
 | `doomsday-0.0.1`（`seq=723`，[`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)） | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | 补全 4K `>65535` 派发折叠、`tileY` 9-bit 位宽扩宽并修复 `lane_pairs.rs` Wave32 漏调 `apply_ei_fold`（修复 4K 底部光斑与 4K 派发）。 |
-| **`doomsday-0.0.2`**（`seq=730`，[`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | 新增 16-bit 整数类型化缓冲通道（`typed_int.rs`）、Wave32 PS `nonUniformIndex` 与跨半波 `LKI-05` 门控、Wave32 `v_rcp_f32` IEEE 精度增强、`ds_swizzle_b32` 失活 lane 归零与 Wave32 冗余 `waveReadLaneFirst` 折叠。 |
+| `doomsday-0.0.2`（`seq=730`，[`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | 新增 16-bit 整数类型化缓冲通道（`typed_int.rs`）、Wave32 PS `nonUniformIndex` 与跨半波 `LKI-05` 门控、Wave32 `v_rcp_f32` IEEE 精度增强、`ds_swizzle_b32` 失活 lane 归零与 Wave32 冗余 `waveReadLaneFirst` 折叠。 |
+| `doomsday-0.0.3`（`seq=735`，[`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| **`doomsday-0.0.4`**（`seq=740`，[`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
 
 ---
 

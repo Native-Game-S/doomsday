@@ -566,6 +566,21 @@ namespace GTA6Launcher
                 && !s8.Contains("--no-reexec"),
                 "core_step8_pso_v6_real_exe_args");
 
+            string s8sc = LauncherForm.BuildStep8SelfcheckArgs(@"Y:\a", @"Y:\a\shaders.rpf", @"X:\shaders.rpf", @"X:\exe", @"Y:\emb", 32, @"P:\m.gz", @"Y:\pso_cache_w32_v6.bin", @"Y:\pso_selfcheck_standalone.log", 40);
+            Assert(s8sc.StartsWith("--prewarm-selfcheck ", StringComparison.Ordinal)
+                && s8sc.Contains("--selfcheck-samples 40")
+                && s8sc.Contains("pso_selfcheck_standalone.log")
+                && !s8sc.Contains("--fresh"),
+                "core_step8_standalone_selfcheck_args");
+
+            const ulong GiB = 1024UL * 1024UL * 1024UL;
+            Assert(LauncherForm.ComputePsoThreadsStatic(12, 5UL * GiB) == 2
+                && LauncherForm.ComputePsoThreadsStatic(12, 8UL * GiB) == 4
+                && LauncherForm.ComputePsoThreadsStatic(12, 12UL * GiB) == 6
+                && LauncherForm.ComputePsoThreadsStatic(12, 20UL * GiB) == 12
+                && LauncherForm.ComputePsoThreadsStatic(12, 0UL) == 6,
+                "core_step8_ram_adaptive_pso_threads");
+
             var prewarmEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var gameEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { prewarmEnv[k] = v; }, @"Y:\a", @"Y:\b", true, "1920x1080", 0.07, false, @"Y:\sess");
@@ -589,15 +604,21 @@ namespace GTA6Launcher
             Directory.CreateDirectory(fbDir);
             File.WriteAllText(Path.Combine(fbDir, "launcher.log"), "launcher\n", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fbDir, "doomsday_native_prewarm.log"), "prewarm native\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fbDir, "doomsday_native_selfcheck.log"), "selfcheck native\n", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fbDir, "pso_prewarm.log"), "PREWARM v6 DONE\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fbDir, "pso_selfcheck_standalone.log"), "PREWARM_SELFCHECK_VERDICT mode=standalone verdict=PASS_FAST\n", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fbDir, "env_snapshot_prewarm-20261222-235959-1234.txt"), "Mode : prewarm\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fbDir, "env_snapshot_selfcheck-20261222-235959-5678.txt"), "Mode : prewarm-selfcheck\n", new UTF8Encoding(false));
             string fbZip = Path.Combine(dir, "fb_prewarm_test.zip");
             int fbCount = LauncherForm.ExportFeedbackZipFiles(fbDir, fbZip, false, null, null);
-            Assert(fbCount == 4 && File.Exists(fbZip), "core_step8_feedback_packs_prewarm_logs_count");
+            Assert(fbCount == 7 && File.Exists(fbZip), "core_step8_feedback_packs_prewarm_logs_count");
             using (var za = ZipFile.OpenRead(fbZip)) {
                 Assert(za.GetEntry("doomsday_native_prewarm.log") != null
+                    && za.GetEntry("doomsday_native_selfcheck.log") != null
                     && za.GetEntry("pso_prewarm.log") != null
-                    && za.GetEntry("env_snapshot_prewarm-20261222-235959-1234.txt") != null,
+                    && za.GetEntry("pso_selfcheck_standalone.log") != null
+                    && za.GetEntry("env_snapshot_prewarm-20261222-235959-1234.txt") != null
+                    && za.GetEntry("env_snapshot_selfcheck-20261222-235959-5678.txt") != null,
                     "core_step8_feedback_packs_prewarm_log_entries");
             }
 

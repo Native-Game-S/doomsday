@@ -5098,12 +5098,14 @@ namespace GTA6Launcher {
                 NativeWin32.ProbeDriveStorageKind(srcDir, out _sourceDriveKind, out _sourceDriveIsHdd, out _sourceDriveDetail);
             }
 
-            // Adaptive thread & concurrency budgets by storage kind, logical core count, and GPU vendor gate
+            // Adaptive thread & concurrency budgets by storage kind, logical core count, available RAM, and GPU vendor gate
             int verifyThreads = _sourceDriveIsHdd ? 1 : Math.Max(2, Math.Min(3, cpuCount / 4));
             int rpfThreads = _targetDriveIsHdd ? Math.Max(4, Math.Min(12, cpuCount)) : cpuCount;
             int ttpfThreads = _targetDriveIsHdd ? Math.Max(4, Math.Min(12, cpuCount)) : cpuCount;
             int shaderThreads = _targetDriveIsHdd ? cpuCount : Math.Max(4, Math.Min(12, cpuCount));
-            int psoThreads = Math.Max(4, Math.Min(12, cpuCount));
+            ulong sysTotalPhys, sysAvailPhys, sysTotalPf, sysAvailPf;
+            NativeWin32.ProbeSystemMemory(out sysTotalPhys, out sysAvailPhys, out sysTotalPf, out sysAvailPf);
+            int psoThreads = ComputePsoThreadsStatic(cpuCount, sysAvailPhys);
 
             string actualVendor = (_adapter != null && !string.IsNullOrEmpty(_adapter.VendorHex)) ? _adapter.VendorHex : "unknown";
             string actualGpuName = (_adapter != null && !string.IsNullOrEmpty(_adapter.Name)) ? _adapter.Name : "unknown";
@@ -5119,9 +5121,9 @@ namespace GTA6Launcher {
             Directory.CreateDirectory(Path.Combine(_buildDir, "tools_tmp"));
 
             AppendLog(string.Format(CultureInfo.InvariantCulture,
-                "[PIPELINE] mode={0} cpus={1} source={2}({3}) target={4}({5}) threads(verify={6},rpf={7},ttpf={8},shader={9},pso={10},bink={11}hw+{12}sw)",
+                "[PIPELINE] mode={0} cpus={1} avail_phys={2:F2}GiB source={3}({4}) target={5}({6}) threads(verify={7},rpf={8},ttpf={9},shader={10},pso={11},bink={12}hw+{13}sw)",
                 _targetDriveIsHdd ? "HDD_SequentialIO_OverlappedCPUGPU" : "NVMe_SSD_ParallelDAG",
-                cpuCount, _sourceDriveKind, _sourceDriveDetail, _targetDriveKind, _targetDriveDetail,
+                cpuCount, sysAvailPhys / (1024.0 * 1024.0 * 1024.0), _sourceDriveKind, _sourceDriveDetail, _targetDriveKind, _targetDriveDetail,
                 verifyThreads, rpfThreads, ttpfThreads, shaderThreads, psoThreads, binkHwWorkers, binkSwWorkers));
             AppendLog(string.Format(CultureInfo.InvariantCulture,
                 "[BINK_GATE] gpu_vendor={0} gpu_name='{1}' sim_override='{2}' effective_vendor={3} allow_hw={4} -> hw_workers={5} sw_workers={6} hw_encoder={7} hw_qvs={8} sw_qvs=65",
@@ -6132,6 +6134,16 @@ namespace GTA6Launcher {
             }
         }
 
+        internal static int ComputePsoThreadsStatic(int cpuCount, ulong availPhysBytes) {
+            int baseMax = Math.Max(4, Math.Min(12, Math.Max(2, cpuCount)));
+            const ulong GiB = 1024UL * 1024UL * 1024UL;
+            if (availPhysBytes == 0) return Math.Min(baseMax, 6);
+            if (availPhysBytes < 6UL * GiB) return Math.Min(baseMax, 2);
+            if (availPhysBytes < 10UL * GiB) return Math.Min(baseMax, 4);
+            if (availPhysBytes < 14UL * GiB) return Math.Min(baseMax, 6);
+            return baseMax;
+        }
+
         internal static string BuildStep8PsoArgs(
             string assetsDir,
             string cookedShadersRpf,
@@ -6158,6 +6170,118 @@ namespace GTA6Launcher {
                 Quote(psoLog),
                 threads,
                 fresh ? " --fresh" : "");
+        }
+
+        internal static string BuildStep8SelfcheckArgs(
+            string assetsDir,
+            string cookedShadersRpf,
+            string origShadersRpf,
+            string exePath,
+            string embDir,
+            int wave,
+            string manifestGz,
+            string cachePath,
+            string selfcheckLog,
+            int samplesPerKind)
+        {
+            int samples = Math.Max(1, Math.Min(200, samplesPerKind));
+            return string.Format(CultureInfo.InvariantCulture,
+                "--prewarm-selfcheck --assets-dir {0} --cooked-shaders-rpf {1} --orig-shaders-rpf {2} --exe {3} --emb-dir {4} --wave {5} --manifest {6} --cache {7} --log {8} --selfcheck-samples {9}",
+                Quote(assetsDir),
+                Quote(cookedShadersRpf),
+                Quote(origShadersRpf),
+                Quote(exePath),
+                Quote(embDir),
+                wave,
+                Quote(manifestGz),
+                Quote(cachePath),
+                Quote(selfcheckLog),
+                samples);
+        }
+
+        private void RunInGamePrewarmSelfcheck(string gameExe, string arguments, string psoLogPath, string selfcheckLogPath) {
+            CheckCanceled();
+            AppendLog(">> [in-game prewarm standalone selfcheck] " + gameExe + " " + arguments);
+
+            var psi = new ProcessStartInfo();
+            psi.FileName = gameExe;
+            psi.Arguments = arguments;
+            psi.WorkingDirectory = _assetsDir;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            ApplyGameDiagEnvStatic(
+                delegate(string k, string v) { psi.EnvironmentVariables[k] = v; },
+                _assetsDir,
+                _buildDir,
+                true,
+                null,
+                _mouseSensDegPerCount,
+                _mouseInvertY,
+                null);
+
+            var summaryLines = new List<string>();
+            TrackedProcessRunResult runRes = RunTrackedProcessWithLifecycleStatic(
+                psi,
+                _procLock,
+                _activeJobs,
+                _activeChildren,
+                delegate { return _cancelRequested; },
+                KillActiveChild,
+                _toolPriority,
+                delegate(string line) {
+                    if (!line.StartsWith("@@PROGRESS ", StringComparison.Ordinal)) {
+                        AppendLog("[SELFCHECK] " + line);
+                        if (line.StartsWith("PREWARM_SELFCHECK", StringComparison.Ordinal) ||
+                            line.StartsWith("PREWARM_ENV_ALIGNMENT", StringComparison.Ordinal) ||
+                            line.StartsWith("PREWARM_CLEAN_TEARDOWN", StringComparison.Ordinal)) {
+                            summaryLines.Add(line);
+                        }
+                    }
+                },
+                delegate(string line) {
+                    AppendLog("[SELFCHECK-ERR] " + line);
+                },
+                null,
+                null);
+
+            RecordProfileMetric(new ProfileMetric {
+                Step = 8,
+                Kind = "tool",
+                Name = "doomsday:prewarm-selfcheck",
+                WallSec = runRes.WallSec,
+                CpuUserSec = runRes.CpuUserSec,
+                CpuKernelSec = runRes.CpuKernelSec,
+                ReadBytes = runRes.ReadBytes,
+                WriteBytes = runRes.WriteBytes,
+                ReadOps = runRes.ReadOps,
+                WriteOps = runRes.WriteOps,
+                Priority = _toolPriority.ToString()
+            });
+
+            CheckCanceled();
+            try {
+                if (summaryLines.Count > 0 && !string.IsNullOrEmpty(psoLogPath)) {
+                    var sb = new StringBuilder();
+                    sb.AppendLine();
+                    sb.AppendLine("=== STANDALONE SELFCHECK (CHILD PROCESS) ===");
+                    foreach (string s in summaryLines) sb.AppendLine(s);
+                    File.AppendAllText(psoLogPath, sb.ToString(), new UTF8Encoding(false));
+                }
+            } catch { }
+
+            if (runRes.ExitCode != 0) {
+                AppendLog(string.Format(CultureInfo.InvariantCulture,
+                    "WARN: 独立进程 PSO 跨进程自检返回非零退出码 0x{0:X8}（详情见 {1}；不阻断已完成缓存）",
+                    unchecked((uint)runRes.ExitCode), selfcheckLogPath));
+            } else {
+                AppendLog(string.Format(CultureInfo.InvariantCulture,
+                    "独立进程 PSO 跨进程自检完成，耗时 {0:F1}s（详情已写入 pso_prewarm.log 与 pso_selfcheck_standalone.log）",
+                    runRes.WallSec));
+            }
         }
 
         private void RunInGamePrewarm(string gameExe, string arguments, Action<string, long, long> onProgress) {
@@ -6287,9 +6411,17 @@ namespace GTA6Launcher {
             RunInGamePrewarm(gameExe, args, delegate(string step, long d, long t) {
                 if (step == "pso" && t > 0) {
                     lastTotal = t;
-                    SetProgress(8, "PSO v6 预编译（真 exe）", d, t, (double)d / t);
+                    SetProgress(8, "PSO v6 预编译（真 exe）", d, t, (double)d / t * 0.96);
                 }
             });
+            // P0-1: Launch a true independent child process (`--prewarm-selfcheck`, minimal device)
+            // sampling 20 early + 20 late CS/Mesh/Gfx PSOs to verify cross-process driver cache reuse.
+            string selfcheckLog = Path.Combine(_buildDir, "pso_selfcheck_standalone.log");
+            string selfcheckArgs = BuildStep8SelfcheckArgs(
+                _assetsDir, cookedShadersRpf, origShadersRpf, exePath, _embShDir,
+                wave, manGz, cachePath, selfcheckLog, 40);
+            SetProgress(8, "校验 PSO 跨进程缓存（独立进程）", lastTotal, lastTotal, 0.98);
+            RunInGamePrewarmSelfcheck(gameExe, selfcheckArgs, psoLog, selfcheckLog);
             SetProgress(8, "PSO v6 预编译（真 exe）", lastTotal, lastTotal, 1.0);
         }
 
@@ -6368,7 +6500,7 @@ namespace GTA6Launcher {
             try {
                 string logOut = Path.Combine(sessionDir, "logs");
                 Directory.CreateDirectory(logOut);
-                foreach (string fn in new[] { "doomsday_native.log", "doomsday_native_prewarm.log", "doomsday.log", "pso_prewarm.log", "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv", "wer_events.txt" }) {
+                foreach (string fn in new[] { "doomsday_native.log", "doomsday_native_prewarm.log", "doomsday_native_selfcheck.log", "doomsday.log", "pso_prewarm.log", "pso_selfcheck_standalone.log", "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv", "wer_events.txt" }) {
                     string s = Path.Combine(_buildDir, fn);
                     if (File.Exists(s)) File.Copy(s, Path.Combine(logOut, fn), true);
                 }
@@ -6434,7 +6566,7 @@ namespace GTA6Launcher {
                 CollectWerEventsStatic(DateTime.UtcNow.AddHours(-2), Path.Combine(buildDir, "wer_events.txt"), logFn);
             }
             string[] allowedExact = new string[] {
-                "launcher.log", "doomsday_native.log", "doomsday_native_prewarm.log", "doomsday.log", "pso_prewarm.log",
+                "launcher.log", "doomsday_native.log", "doomsday_native_prewarm.log", "doomsday_native_selfcheck.log", "doomsday.log", "pso_prewarm.log", "pso_selfcheck_standalone.log",
                 "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv",
                 "wer_events.txt", "version.txt"
             };
