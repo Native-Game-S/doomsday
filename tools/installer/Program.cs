@@ -6372,7 +6372,7 @@ namespace GTA6Launcher {
                     string s = Path.Combine(_buildDir, fn);
                     if (File.Exists(s)) File.Copy(s, Path.Combine(logOut, fn), true);
                 }
-                foreach (string pat in new[] { "crash-*.dmp", "blackbox_*.txt", "env_snapshot*.txt" }) {
+                foreach (string pat in new[] { "crash-*.dmp", "blackbox_*.txt", "env_snapshot*.txt", "auto_lowfps_*.txt" }) {
                     foreach (string f in Directory.GetFiles(_buildDir, pat, SearchOption.TopDirectoryOnly)) {
                         var fi = new FileInfo(f);
                         if (fi.LastWriteTimeUtc >= launchUtc) {
@@ -6449,7 +6449,7 @@ namespace GTA6Launcher {
                         if (string.Equals(fn, "launcher.log", StringComparison.OrdinalIgnoreCase)) hasLauncherLog = true;
                     }
                 }
-                foreach (string pat in new[] { "crash-*.dmp", "blackbox_*.txt", "env_snapshot*.txt" }) {
+                foreach (string pat in new[] { "crash-*.dmp", "blackbox_*.txt", "env_snapshot*.txt", "auto_lowfps_*.txt" }) {
                     foreach (string f in Directory.GetFiles(buildDir, pat, SearchOption.TopDirectoryOnly)) {
                         string bn = Path.GetFileName(f);
                         if (packedNames.Add(bn)) {
@@ -6468,7 +6468,10 @@ namespace GTA6Launcher {
                 }
                 string playtestsDir = Path.Combine(buildDir, "playtests");
                 if (Directory.Exists(playtestsDir)) {
-                    string[] markTextFiles = new string[] { "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv" };
+                    string[] markTextFiles = new string[] {
+                        "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv", "gpu_pass_top.txt"
+                    };
+                    var allMarkDirs = new List<KeyValuePair<string, string>>();
                     foreach (string sessDir in Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly)) {
                         string sessName = Path.GetFileName(sessDir);
                         string sessLogsDir = Path.Combine(sessDir, "logs");
@@ -6482,13 +6485,68 @@ namespace GTA6Launcher {
                                 }
                             }
                         }
+                        foreach (string lf in Directory.GetFiles(sessDir, "auto_lowfps_*.txt", SearchOption.TopDirectoryOnly)) {
+                            string lbn = Path.GetFileName(lf);
+                            string entryKey = "marks/" + sessName + "/" + lbn;
+                            if (packedNames.Add(entryKey)) {
+                                filesToPack.Add(new KeyValuePair<string, string>(entryKey, lf));
+                            }
+                        }
                         foreach (string mDir in Directory.GetDirectories(sessDir, "mark_*", SearchOption.TopDirectoryOnly)) {
                             string mName = Path.GetFileName(mDir);
+                            allMarkDirs.Add(new KeyValuePair<string, string>(sessName + "/" + mName, mDir));
                             foreach (string mf in markTextFiles) {
                                 string mp = Path.Combine(mDir, mf);
                                 if (File.Exists(mp)) {
-                                    filesToPack.Add(new KeyValuePair<string, string>(
-                                        "marks/" + sessName + "/" + mName + "/" + mf, mp));
+                                    string entryKey = "marks/" + sessName + "/" + mName + "/" + mf;
+                                    if (packedNames.Add(entryKey)) {
+                                        filesToPack.Add(new KeyValuePair<string, string>(entryKey, mp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Sort marks newest-first and pack F9 screenshots (frame.png, latest 6) and
+                    // replay clips (clip.mp4, latest 3) automatically within an 80 MiB media budget
+                    // so visual bug reports always include raw screenshots & clips without player action.
+                    allMarkDirs.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b) {
+                        DateTime ta = Directory.GetLastWriteTimeUtc(a.Value);
+                        DateTime tb = Directory.GetLastWriteTimeUtc(b.Value);
+                        int cmp = tb.CompareTo(ta);
+                        return cmp != 0 ? cmp : string.Compare(b.Key, a.Key, StringComparison.OrdinalIgnoreCase);
+                    });
+                    const long MaxMarkMediaBytes = 80L * 1024L * 1024L;
+                    long packedMediaBytes = 0;
+                    int pngPacked = 0;
+                    int mp4Packed = 0;
+                    foreach (var mk in allMarkDirs) {
+                        if (pngPacked < 6) {
+                            string pngPath = Path.Combine(mk.Value, "frame.png");
+                            if (File.Exists(pngPath)) {
+                                long sz = new FileInfo(pngPath).Length;
+                                if (pngPacked == 0 || packedMediaBytes + sz <= MaxMarkMediaBytes) {
+                                    string entryKey = "marks/" + mk.Key + "/frame.png";
+                                    if (packedNames.Add(entryKey)) {
+                                        filesToPack.Add(new KeyValuePair<string, string>(entryKey, pngPath));
+                                        packedMediaBytes += sz;
+                                        pngPacked++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    foreach (var mk in allMarkDirs) {
+                        if (mp4Packed < 3) {
+                            string mp4Path = Path.Combine(mk.Value, "clip.mp4");
+                            if (File.Exists(mp4Path)) {
+                                long sz = new FileInfo(mp4Path).Length;
+                                if (packedMediaBytes + sz <= MaxMarkMediaBytes) {
+                                    string entryKey = "marks/" + mk.Key + "/clip.mp4";
+                                    if (packedNames.Add(entryKey)) {
+                                        filesToPack.Add(new KeyValuePair<string, string>(entryKey, mp4Path));
+                                        packedMediaBytes += sz;
+                                        mp4Packed++;
+                                    }
                                 }
                             }
                         }
@@ -6505,8 +6563,13 @@ namespace GTA6Launcher {
 
             using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create)) {
                 foreach (var kv in filesToPack) {
-                    // Copy via FileShare.ReadWrite so active launcher.log can always be zipped cleanly
-                    var entry = archive.CreateEntry(kv.Key, CompressionLevel.Optimal);
+                    // Copy via FileShare.ReadWrite so active launcher.log can always be zipped cleanly.
+                    // Store already-compressed .png/.mp4 without re-deflating for fast feedback export.
+                    bool preCompressed = kv.Key.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase);
+                    var entry = archive.CreateEntry(
+                        kv.Key,
+                        preCompressed ? CompressionLevel.NoCompression : CompressionLevel.Optimal);
                     using (var src = new FileStream(kv.Value, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     using (var dst = entry.Open()) {
                         src.CopyTo(dst);

@@ -28,6 +28,19 @@ pub const fn null_desc_offset_for_props(props0: u32) -> u32 {
     uav_off + kind
 }
 
+/// Full typed NULL descriptor offset taking `props1` (component type) into
+/// account. DXIL kind `0` (`Invalid`) is never emitted by real resources, so
+/// slots `0` (SRV) and `16` (UAV) serve `TypedBuffer<UINT>` (`kind=10, comp=5`).
+#[inline]
+pub const fn null_desc_offset_for_props_full(props0: u32, props1: u32) -> u32 {
+    let raw = props0 & 0xFF;
+    let uav_off = if (props0 & 0x1000) != 0 { 16 } else { 0 };
+    if raw == 10 && (props1 & 0xFF) == 5 {
+        return uav_off;
+    }
+    null_desc_offset_for_props(props0)
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -482,7 +495,7 @@ impl Shader {
     ) -> V {
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         let index = if !sampler && clamp_view && limit != 0 {
-            let null_idx = limit + null_desc_offset_for_props(props.0);
+            let null_idx = limit + null_desc_offset_for_props_full(props.0, props.1);
             if let Some(ci) = self.m.int_value(index) {
                 let cu = ci as u32;
                 if (guard_zero && cu == 0) || cu >= limit {

@@ -1347,19 +1347,31 @@ impl ConsoleSim {
                 if name.starts_with("buffer_load_format_") {
                     let Some(Operand::Vector { reg, dwords }) = *data else { unreachable!() };
                     let d16 = name.contains("_d16_");
+                    let channels = if name.ends_with("_xyzw") {
+                        4
+                    } else if name.ends_with("_xyz") {
+                        3
+                    } else if name.ends_with("_xy") {
+                        2
+                    } else {
+                        1
+                    };
                     let mut outs = vec![[0u32; 64]; dwords as usize];
                     for lane in 0..wave_w {
                         if (exec >> lane) & 1 == 0 { continue; }
                         let vidx = if *idxen { Self::read_valu_lane(w, inst, addr, lane, 0) } else { byte_addr(lane) / 16 };
                         let base_dw = (vidx as usize) * 4;
                         if d16 {
-                            let c0 = f32_to_f16(f32::from_bits(mem.buf_read_dw(slot, base_dw)));
-                            let c1 = f32_to_f16(f32::from_bits(mem.buf_read_dw(slot, base_dw + 1)));
-                            let c2 = f32_to_f16(f32::from_bits(mem.buf_read_dw(slot, base_dw + 2)));
-                            let c3 = f32_to_f16(f32::from_bits(mem.buf_read_dw(slot, base_dw + 3)));
-                            outs[0][lane] = (c0 as u32) | ((c1 as u32) << 16);
+                            // All 65 `buffer_*_format_d16_*` shaders in GTA VI are
+                            // `compute_graph_ops:*` operating on `R16G16B16A16_UINT` /
+                            // `R16_UINT` typed views (raw 16-bit lane transfer).
+                            let c0 = mem.buf_read_dw(slot, base_dw) & 0xFFFF;
+                            let c1 = if channels > 1 { mem.buf_read_dw(slot, base_dw + 1) & 0xFFFF } else { 0 };
+                            let c2 = if channels > 2 { mem.buf_read_dw(slot, base_dw + 2) & 0xFFFF } else { 0 };
+                            let c3 = if channels > 3 { mem.buf_read_dw(slot, base_dw + 3) & 0xFFFF } else { 0 };
+                            outs[0][lane] = c0 | (c1 << 16);
                             if dwords > 1 {
-                                outs[1][lane] = (c2 as u32) | ((c3 as u32) << 16);
+                                outs[1][lane] = c2 | (c3 << 16);
                             }
                         } else {
                             for k in 0..dwords as usize {
@@ -1380,10 +1392,10 @@ impl ConsoleSim {
                         if d16 {
                             let w0 = Self::read_valu_lane(w, inst, &Operand::Vector { reg, dwords: 1 }, lane, 0);
                             let w1 = Self::read_valu_lane(w, inst, &Operand::Vector { reg: reg + 1, dwords: 1 }, lane, 0);
-                            mem.buf_write_dw(slot, base_dw, f16_to_f32((w0 & 0xFFFF) as u16).to_bits());
-                            mem.buf_write_dw(slot, base_dw + 1, f16_to_f32((w0 >> 16) as u16).to_bits());
-                            mem.buf_write_dw(slot, base_dw + 2, f16_to_f32((w1 & 0xFFFF) as u16).to_bits());
-                            mem.buf_write_dw(slot, base_dw + 3, f16_to_f32((w1 >> 16) as u16).to_bits());
+                            mem.buf_write_dw(slot, base_dw, w0 & 0xFFFF);
+                            mem.buf_write_dw(slot, base_dw + 1, w0 >> 16);
+                            mem.buf_write_dw(slot, base_dw + 2, w1 & 0xFFFF);
+                            mem.buf_write_dw(slot, base_dw + 3, w1 >> 16);
                         } else {
                             let n = if name.ends_with("_xyzw") { 4 } else if name.ends_with("_xyz") { 3 } else if name.ends_with("_xy") { 2 } else { 1 };
                             for k in 0..n {

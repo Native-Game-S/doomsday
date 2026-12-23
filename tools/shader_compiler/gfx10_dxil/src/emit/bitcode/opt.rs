@@ -1173,6 +1173,133 @@ impl Module {
         bound
     }
 
+    /// Full-depth O(N) wave-uniformity table for Wave32 targets: identifies SSA
+    /// instructions guaranteed identical across every active lane of the wave
+    /// (constants, `groupId`, uniform `cbufferLoadLegacy`, read-only SRV loads at
+    /// uniform coordinates, wave broadcasts in uniformly-reached blocks before any
+    /// `discard`, uniform phis in uniformly-reached blocks, and pure ops on
+    /// uniform operands).
+    fn compute_wave32_uniform_table(&self, tree: &Tree) -> Vec<bool> {
+        let nb = self.blocks.len();
+        let ni = self.insts.len();
+        let mut rpo_pos = vec![usize::MAX; nb];
+        for (pos, &b) in tree.order.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+        let mut uniform_inst = vec![false; ni];
+        let mut uniform_block_exit = vec![false; nb];
+
+        let is_readonly_srv = |h: V| -> bool {
+            let V::Inst(ai) = h else { return false };
+            let Op::Call(f, args) = &self.insts[ai as usize].op else {
+                return false;
+            };
+            if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+                return false;
+            }
+            let Some(&V::Const(props)) = args.get(2) else {
+                return false;
+            };
+            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+                return false;
+            };
+            let Some(&f0) = fields.first() else {
+                return false;
+            };
+            matches!(self.consts[f0 as usize].1, Const::Int(kind) if (kind & 0x1000) == 0)
+        };
+
+        for &b in &tree.order {
+            let block_uniform = if b == 0 {
+                tree.preds[0].is_empty()
+            } else {
+                !tree.preds[b].is_empty()
+                    && tree.preds[b].iter().all(|&p| {
+                        rpo_pos[p] < rpo_pos[b]
+                            && uniform_block_exit[p]
+                            && match self.blocks[p].term {
+                                Some(Term::CondBr(c, _, _)) => {
+                                    matches!(c, V::Const(_))
+                                        || matches!(c, V::Inst(ci) if uniform_inst[ci as usize])
+                                }
+                                _ => true,
+                            }
+                    })
+            };
+            if block_uniform {
+                for &pid in &self.blocks[b].phis {
+                    if let Op::Phi(ref incoming) = self.insts[pid as usize].op
+                        && !incoming.is_empty()
+                        && incoming.iter().all(|&(v, _)| {
+                            matches!(v, V::Const(_))
+                                || matches!(v, V::Inst(vi) if uniform_inst[vi as usize])
+                        })
+                    {
+                        uniform_inst[pid as usize] = true;
+                    }
+                }
+            }
+            let mut live_uniform = block_uniform;
+            for &id in &self.blocks[b].body {
+                let val_u = |v: V| -> bool {
+                    matches!(v, V::Const(_))
+                        || matches!(v, V::Inst(vi) if uniform_inst[vi as usize])
+                };
+                let is_u = match &self.insts[id as usize].op {
+                    Op::Bin(_, a, b)
+                    | Op::BinStrict(_, a, b)
+                    | Op::FDivArcp(a, b)
+                    | Op::Cmp(_, a, b) => val_u(*a) && val_u(*b),
+                    Op::Cast(_, a) | Op::Extract(a, _) => val_u(*a),
+                    Op::Select(c, t, f) => val_u(*c) && val_u(*t) && val_u(*f),
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.discard" {
+                            live_uniform = false;
+                            false
+                        } else if name == "dx.op.groupId.i32" {
+                            true
+                        } else if name.starts_with("dx.op.waveReadLaneFirst.")
+                            || name.starts_with("dx.op.waveActive")
+                            || name == "dx.op.waveAnyTrue"
+                            || name == "dx.op.waveAllTrue"
+                        {
+                            live_uniform
+                        } else if name.starts_with("dx.op.cbufferLoadLegacy.") && args.len() >= 3 {
+                            val_u(args[1]) && val_u(args[2])
+                        } else if name == "dx.op.createHandleFromBinding" && args.len() >= 4 {
+                            self.int_k(args[3]).is_some_and(|(_, k)| k == 0) && val_u(args[2])
+                        } else if name == "dx.op.annotateHandle" && args.len() >= 2 {
+                            val_u(args[1])
+                        } else if name == "dx.op.createHandleFromHeap" && args.len() >= 4 {
+                            self.int_k(args[3]).is_some_and(|(_, k)| k == 0) && val_u(args[1])
+                        } else if (name.starts_with("dx.op.rawBufferLoad.")
+                            || name.starts_with("dx.op.bufferLoad.")
+                            || name.starts_with("dx.op.textureLoad."))
+                            && args.len() >= 2
+                        {
+                            is_readonly_srv(args[1]) && args.iter().all(|&a| val_u(a))
+                        } else if name.starts_with("dx.op.unary.")
+                            || name.starts_with("dx.op.binary.")
+                            || name.starts_with("dx.op.tertiary.")
+                            || name.starts_with("dx.op.unaryBits.")
+                            || name == "dx.op.legacyF16ToF32"
+                            || name == "dx.op.legacyF32ToF16"
+                        {
+                            args.iter().all(|&a| val_u(a))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                uniform_inst[id as usize] = is_u;
+            }
+            uniform_block_exit[b] = live_uniform;
+        }
+        uniform_inst
+    }
+
     /// True if `v` is provably wave-uniform across all active lanes wherever it
     /// is evaluated: constants, `groupId`, uniform `cbufferLoadLegacy`, wave
     /// broadcasts defined in the non-loop entry block before any `discard`, and
@@ -3464,6 +3591,15 @@ impl Module {
                 entry_wave_ok[id as usize] = true;
             }
         }
+        // On Wave32, compute a full-depth O(N) wave-uniformity table so long
+        // uniform scalar chains (e.g. `CS_ScreenProbes_ActivateRays`, 460+
+        // redundant `waveReadLaneFirst.i32` calls beyond depth 6) fold cleanly
+        // without changing Wave64 output.
+        let wave32_uniform_inst = if crate::emit::host_max_wave() < 64 {
+            self.compute_wave32_uniform_table(&tree)
+        } else {
+            Vec::new()
+        };
         // Protect `OI-005`/`OI-006`/`OI-008` `waveReadLaneFirst.i32` barriers
         // that intentionally isolate `getDimensions` or `nonUniformIndex = true`
         // heap handles from uniform `rawBufferLoad` / `sample` handles so
@@ -3687,7 +3823,13 @@ impl Module {
                 {
                     let arg = args[1];
                     let same_block_rfl = matches!(arg, V::Inst(ai) if rfl_in_block.contains(&ai));
-                    if same_block_rfl || self.is_wave_uniform(arg, &entry_wave_ok, 6) {
+                    let arg_table_uniform = !wave32_uniform_inst.is_empty()
+                        && (matches!(arg, V::Const(_))
+                            || matches!(arg, V::Inst(ai) if wave32_uniform_inst[ai as usize]));
+                    if same_block_rfl
+                        || arg_table_uniform
+                        || self.is_wave_uniform(arg, &entry_wave_ok, 6)
+                    {
                         repl[i as usize] = Some(arg);
                         changed = true;
                         continue;
@@ -6313,5 +6455,90 @@ mod tests {
             };
             host.compute_pipeline(&shader).expect("compute PSO must compile on RDNA4");
         }
+    }
+
+    #[test]
+    fn wave32_uniform_table_folds_deep_srv_chain_and_preserves_uav_and_divergent() {
+        let prev = crate::emit::host_max_wave();
+        crate::emit::set_host_max_wave(32);
+
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        s.user_data = 4;
+        let b = s.entry;
+        let (i32t, f32t, i8t) = (s.t.i32, s.t.f32, s.m.int(8));
+        let (k0, k1, k4, k118, k139) = (
+            s.m.i32(0),
+            s.m.i32(1),
+            s.m.i32(4),
+            s.m.i32(118),
+            s.m.i32(139),
+        );
+        let mask1 = s.m.i8(1);
+        let iu = s.m.undef(i32t);
+        let _ = (f32t, i8t, k118, k139);
+
+        // Read-only SRV (props0 = 11, UAV bit 0x1000 clear) at uniform offset 0.
+        let h_srv = s.heap_handle(b, k0, false, false, (11, 0));
+        let srv_ret = s.op(
+            b,
+            "rawBufferLoad.f32",
+            super::Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[h_srv, k0, iu, mask1, k4],
+        );
+        let srv_f = s.m.extract(b, srv_ret, 0);
+        let mut x = s.m.cast(b, super::Cast::Bitcast, srv_f, i32t);
+        // 10-deep chain (> old depth=6 limit!)
+        for _ in 0..10 {
+            x = s.m.bin(b, super::Bin::Add, x, k1);
+        }
+        // Must fold away on Wave32!
+        let rfl_deep = s.op(b, "waveReadLaneFirst.i32", super::Attr::NoUnwind, i32t, 118, &[x]);
+
+        // Lane-varying threadIdInGroup -> must NOT fold!
+        let tid = s.op(b, "threadIdInGroup.i32", super::Attr::ReadNone, i32t, 95, &[k0]);
+        let rfl_div = s.op(b, "waveReadLaneFirst.i32", super::Attr::NoUnwind, i32t, 118, &[tid]);
+
+        // UAV load (props0 = 0x100b, UAV bit set) -> must NOT assume uniform!
+        let h_uav = s.heap_handle(b, k1, false, false, (11 | 0x1000, 0));
+        let uav_ret = s.op(
+            b,
+            "rawBufferLoad.f32",
+            super::Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[h_uav, k0, iu, mask1, k4],
+        );
+        let uav_f = s.m.extract(b, uav_ret, 0);
+        let uav_i = s.m.cast(b, super::Cast::Bitcast, uav_f, i32t);
+        let rfl_uav = s.op(b, "waveReadLaneFirst.i32", super::Attr::NoUnwind, i32t, 118, &[uav_i]);
+
+        // Sink all three into a rawBufferStore so DCE keeps them alive.
+        let sum1 = s.m.bin(b, super::Bin::Add, rfl_deep, rfl_div);
+        let sum2 = s.m.bin(b, super::Bin::Add, sum1, rfl_uav);
+        let void = s.t.void;
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            super::Attr::NoUnwind,
+            void,
+            140,
+            &[h_uav, k0, iu, sum2, iu, iu, iu, mask1, k4],
+        );
+        s.m.terminate(b, super::Term::Ret);
+        s.m.optimise(ALL);
+
+        let rfl_left = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&s.m.insts[id as usize].op, super::Op::Call(f, _)
+                    if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+            })
+            .count();
+        crate::emit::set_host_max_wave(prev);
+        assert_eq!(rfl_left, 2, "deep SRV chain must fold while tid and UAV readFirst must remain");
     }
 }

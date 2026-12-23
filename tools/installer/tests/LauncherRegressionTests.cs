@@ -600,6 +600,41 @@ namespace GTA6Launcher
                     && za.GetEntry("env_snapshot_prewarm-20261222-235959-1234.txt") != null,
                     "core_step8_feedback_packs_prewarm_log_entries");
             }
+
+            // Verify feedback zip automatically packs F9 gpu_pass_top.txt, frame.png, clip.mp4,
+            // and auto_lowfps_*.txt while honoring the 80 MiB media budget.
+            string fbMediaDir = Path.Combine(dir, "fb_media_marks");
+            string sessDir = Path.Combine(fbMediaDir, "playtests", "session_20261223_160000");
+            string m1Dir = Path.Combine(sessDir, "mark_001_t10.0s_f100");
+            string m2Dir = Path.Combine(sessDir, "mark_002_t20.0s_f200");
+            Directory.CreateDirectory(m1Dir);
+            Directory.CreateDirectory(m2Dir);
+            File.WriteAllText(Path.Combine(fbMediaDir, "launcher.log"), "ok\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(sessDir, "auto_lowfps_01_t45s_gpu_pass_top.txt"), "AUTO_LOW_FPS\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(m1Dir, "mark.json"), "{}\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(m1Dir, "gpu_pass_top.txt"), "PASS TOP 1\n", new UTF8Encoding(false));
+            File.WriteAllBytes(Path.Combine(m1Dir, "frame.png"), new byte[1024]);
+            File.WriteAllBytes(Path.Combine(m1Dir, "clip.mp4"), new byte[4096]);
+            File.WriteAllText(Path.Combine(m2Dir, "mark.json"), "{}\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(m2Dir, "gpu_pass_top.txt"), "PASS TOP 2\n", new UTF8Encoding(false));
+            File.WriteAllBytes(Path.Combine(m2Dir, "frame.png"), new byte[2048]);
+            File.WriteAllBytes(Path.Combine(m2Dir, "clip.mp4"), new byte[8192]);
+            Directory.SetLastWriteTimeUtc(m1Dir, new DateTime(2026, 12, 23, 16, 1, 0, DateTimeKind.Utc));
+            Directory.SetLastWriteTimeUtc(m2Dir, new DateTime(2026, 12, 23, 16, 2, 0, DateTimeKind.Utc));
+            string fbMediaZip = Path.Combine(dir, "fb_media_test.zip");
+            int fbMediaCount = LauncherForm.ExportFeedbackZipFiles(fbMediaDir, fbMediaZip, false, null, null);
+            Assert(fbMediaCount == 10 && File.Exists(fbMediaZip),
+                "core_feedback_packs_f9_media_and_pass_top_count",
+                "count=" + fbMediaCount);
+            using (var za = ZipFile.OpenRead(fbMediaZip)) {
+                Assert(za.GetEntry("marks/session_20261223_160000/auto_lowfps_01_t45s_gpu_pass_top.txt") != null
+                    && za.GetEntry("marks/session_20261223_160000/mark_002_t20.0s_f200/gpu_pass_top.txt") != null
+                    && za.GetEntry("marks/session_20261223_160000/mark_002_t20.0s_f200/frame.png") != null
+                    && za.GetEntry("marks/session_20261223_160000/mark_002_t20.0s_f200/clip.mp4") != null
+                    && za.GetEntry("marks/session_20261223_160000/mark_001_t10.0s_f100/frame.png") != null
+                    && za.GetEntry("marks/session_20261223_160000/mark_001_t10.0s_f100/clip.mp4") != null,
+                    "core_feedback_packs_f9_media_and_pass_top_entries");
+            }
         }
 
         private static string outcomeOrTag(string msg) {

@@ -6,7 +6,8 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Op, Rmw, Tag, Term, V, pred};
@@ -408,6 +409,16 @@ struct Lower<'a> {
     rq_comm_phis: Vec<(usize, usize, usize, V)>,
     lane_pair: Option<lane_pairs::LanePairState>,
     rq_exit_override: Option<usize>,
+    /// Reverse SSA use index for static typed-buffer and reciprocal analyses.
+    uses: super::typed_int::ValueUseIndex,
+    /// Fixed descriptor-table slots `(root_param_slot, table_dword)` whose
+    /// accesses exclusively move raw 16-bit integer/half lanes.
+    half16_places: BTreeSet<(u8, u32)>,
+    /// Cached per-block whole-wave reachability (`all_lane_blocks`) for
+    /// descriptor `Source::Phi` uniformity checks.
+    whole_blocks_cache: OnceCell<Option<Vec<bool>>>,
+    /// Memoized lane-uniformity check for descriptor `Source` DAG nodes.
+    uniform_src_memo: RefCell<HashMap<*const Source, bool>>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1676,6 +1687,10 @@ impl<'a> Lower<'a> {
         }
         let idom = crate::ir::idoms(&p.blocks, &idom_order, &idom_index);
         let has_lds_meet = lds_meet.is_some();
+        let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
+        let uses = super::typed_int::ValueUseIndex::build(p);
+        let half16_places =
+            super::typed_int::collect_half16_table_places(x.native, p, x.res, &scalar, &uses);
         Lower {
             s,
             x,
@@ -1703,7 +1718,7 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
-            scalar: x.res.scalar.iter().copied().collect(),
+            scalar,
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -1840,6 +1855,10 @@ impl<'a> Lower<'a> {
             rq_comm_phis: Vec::new(),
             lane_pair: None,
             rq_exit_override: None,
+            uses,
+            half16_places,
+            whole_blocks_cache: OnceCell::new(),
+            uniform_src_memo: RefCell::new(HashMap::new()),
         }
     }
 
@@ -3812,6 +3831,161 @@ impl<'a> Lower<'a> {
             op,
             &[f],
         )
+    }
+
+    /// Returns `true` iff the `v_rcp_f32` result of `inst` reaches an integer
+    /// quantization / rounding op (`ceil`, `floor`, `trunc`, `rndne`, `cvt_*_f32`)
+    /// through at most one float multiply/add/fma carrier (ignoring type-neutral
+    /// moves/selects/phis). Only there does a 1-2.5 ULP reciprocal error cross an
+    /// integer step boundary (e.g. `ceil(w * rcp(w / 2))` producing 4x4 blocks on
+    /// NVIDIA).
+    fn is_rcp_quantized(&self, inst: &Inst) -> bool {
+        const QUANTIZERS: &[&str] = &[
+            "v_ceil_f32",
+            "v_floor_f32",
+            "v_trunc_f32",
+            "v_rndne_f32",
+            "v_cvt_u32_f32",
+            "v_cvt_i32_f32",
+            "v_cvt_rpi_i32_f32",
+            "v_cvt_flr_i32_f32",
+        ];
+        const CARRIERS: &[&str] = &[
+            "v_mul_f32",
+            "v_mul_legacy_f32",
+            "v_add_f32",
+            "v_sub_f32",
+            "v_subrev_f32",
+            "v_fma_f32",
+            "v_fmaak_f32",
+            "v_fmamk_f32",
+            "v_fmac_f32",
+            "v_mad_f32",
+            "v_madak_f32",
+            "v_madmk_f32",
+            "v_mac_f32",
+        ];
+        let p = self.x.p;
+        let mut best: HashMap<Value, u8> = HashMap::new();
+        let mut stack: Vec<(Value, u8)> = inst
+            .writes
+            .iter()
+            .filter(|(r, _)| matches!(r, Reg::V(_)))
+            .map(|&(_, v)| (v, 0))
+            .collect();
+        while let Some((val, depth)) = stack.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            if let Some(phis) = self.uses.phis.get(&val) {
+                for &pv in phis {
+                    stack.push((pv, depth));
+                }
+            }
+            let Some(sites) = self.uses.insts.get(&val) else {
+                continue;
+            };
+            for &(b, idx) in sites {
+                let u = &p.blocks[b].insts[idx];
+                let op_regs = crate::ir::operand_reads(p, u);
+                if !u.reads.iter().any(|r| r.1 == val && op_regs.contains(&r.0)) {
+                    continue;
+                }
+                let uname = u.name();
+                if QUANTIZERS.contains(&uname) {
+                    return true;
+                }
+                let passthrough = match &u.fields {
+                    Fields::Valu(v)
+                        if v.abs == 0
+                            && v.neg == 0
+                            && v.omod == 0
+                            && !v.clamp
+                            && v.dpp.is_none()
+                            && v.sdwa.is_none() =>
+                    {
+                        matches!(
+                            uname,
+                            "v_mov_b32" | "v_cndmask_b32" | "v_readfirstlane_b32" | "v_readlane_b32"
+                        )
+                    }
+                    Fields::Sop { .. } => uname == "s_mov_b32",
+                    _ => false,
+                };
+                let next_depth = if passthrough {
+                    depth
+                } else if CARRIERS.contains(&uname) && depth < 1 {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, wv) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        stack.push((wv, next_depth));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Refines a host reciprocal quotient `r ≈ 1 / a` to exact IEEE-754
+    /// round-to-nearest `f32` for normal exponents `1..=251` (exponents outside
+    /// that range preserve `r` unchanged). Mirrors [`refine_rcp_nearest_bits`].
+    fn refine_rcp_nearest(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (self.s.m.i32(0x007F_FFFF), self.s.m.i32(0x0080_0000));
+        let (zero, one, k23, k255) = (
+            self.s.m.i32(0),
+            self.s.m.i32(1),
+            self.s.m.i32(23),
+            self.s.m.i32(255),
+        );
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let exp = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let exp = self.s.m.bin(c, Bin::And, exp, k255);
+        let exp_m1 = self.s.m.bin(c, Bin::Sub, exp, one);
+        let max_exp_m1 = self.s.m.i32(250); // exp in 1..=251
+        let is_normal = self.s.m.cmp(c, pred::IULE, exp_m1, max_exp_m1);
+
+        // First correction: `d0 = lo32(ma * mr0)` is signed `ma * mr0 - 2^k`.
+        let mr0 = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr0 = self.s.m.bin(c, Bin::Or, mr0, hidden);
+        let d0 = self.s.m.bin(c, Bin::Mul, ma, mr0);
+
+        // `1 / ma ≈ |r0| * 2^(exp - 127) * 2^-23`.
+        let (abs_mask, exp_mask) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000));
+        let abs_r = self.s.m.bin(c, Bin::And, r0, abs_mask);
+        let abs_r = self.as_float(abs_r);
+        let pow2_e = self.s.m.bin(c, Bin::And, ab, exp_mask);
+        let pow2_e = self.as_float(pow2_e);
+        let inv_ma = self.s.m.bin(c, Bin::Mul, abs_r, pow2_e);
+        let two_m23 = self.s.m.f32(0x3400_0000);
+        let inv_ma = self.s.m.bin(c, Bin::Mul, inv_ma, two_m23);
+        let d0_f = self.s.m.cast(c, Cast::SiToFp, d0, self.s.t.f32);
+        let est = self.s.m.bin(c, Bin::Mul, d0_f, inv_ma);
+        let est = self.unary(26, est); // Round_ne
+        let est_i = self.s.m.cast(c, Cast::FpToSi, est, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, est_i);
+
+        // Final ±1 ULP verification: nearest iff `|2 * d1| < ma`.
+        let mr1 = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr1 = self.s.m.bin(c, Bin::Or, mr1, hidden);
+        let d1 = self.s.m.bin(c, Bin::Mul, ma, mr1);
+        let twice_d1 = self.s.m.bin(c, Bin::Shl, d1, one);
+        let neg_ma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let too_high = self.s.m.cmp(c, pred::SGT, twice_d1, ma);
+        let too_low = self.s.m.cmp(c, pred::SLT, twice_d1, neg_ma);
+        let neg_one = self.s.m.i32(u32::MAX);
+        let step = self.s.m.select(c, too_high, neg_one, zero);
+        let step = self.s.m.select(c, too_low, one, step);
+        let refined = self.s.m.bin(c, Bin::Add, rb, step);
+        let final_bits = self.s.m.select(c, is_normal, refined, r0);
+        self.as_float(final_bits)
     }
 
     fn binary(&mut self, op: u32, a: V, b: V) -> V {
@@ -6057,6 +6231,19 @@ impl<'a> Lower<'a> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
+            // On Wave32, match console EXEC semantics by zeroing inactive source
+            // lanes before cross-lane swizzle (mirrors `ds_bpermute_b32`).
+            let x = if host_max_wave() < 64 {
+                match guard {
+                    Some(g) => {
+                        let z = self.s.m.i32(0);
+                        self.s.m.select(c, g, x, z)
+                    }
+                    None => x,
+                }
+            } else {
+                x
+            };
             let const_perm = if offset & 0x8000 != 0 {
                 Some((offset & 0xFF) as u8)
             } else if offset & 0x3FF == 0x01F && (offset >> 10 & 0x1F) < 4 {
@@ -8288,11 +8475,13 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// In pixel shaders, scalarizes a wave-uniform (non-waterfall) dynamic heap index
-    /// through `waveReadLaneFirst.i32` so inactive quad helper lanes cannot supply a
-    /// dirty descriptor index (`LKI-05`). Non-pixel shader stages are untouched.
+    /// In Wave64 (AMD) pixel shaders, scalarizes a wave-uniform (non-waterfall) dynamic
+    /// heap index through `waveReadLaneFirst.i32` so inactive quad helper lanes cannot
+    /// supply a dirty descriptor index (`LKI-05`, `amdxc64` `OI-006`/`OI-008` guard).
+    /// Disabled on Wave32 (NVIDIA) where unconditional lane-0 broadcast across divergent
+    /// 8x4 pixel warps corrupts descriptor bindings.
     fn pixel_first_lane_heap_index(&mut self, index: V) -> V {
-        if !self.s.pixel || self.s.m.int_value(index).is_some() {
+        if host_max_wave() < 64 || !self.s.pixel || self.s.m.int_value(index).is_some() {
             return index;
         }
         if let Some(v) = self
@@ -8316,6 +8505,49 @@ impl<'a> Lower<'a> {
         self.cache_in_entry(&mut list, v);
         self.first_lane_indices.insert(index, list);
         v
+    }
+
+    /// Cached per-block whole-wave reachability (`all_lane_blocks`).
+    fn cached_whole_blocks(&self) -> Option<&[bool]> {
+        self.whole_blocks_cache
+            .get_or_init(|| all_lane_blocks(self.x.st))
+            .as_deref()
+    }
+
+    /// Returns `true` iff every active lane reaching `src` holds the same
+    /// descriptor. A `Source::Phi` merging paths from per-lane branches (any
+    /// predecessor not in `cached_whole_blocks`) may diverge across lanes and
+    /// therefore requires `NonUniformResourceIndex` on Wave32.
+    fn source_is_lane_uniform(&self, src: &Source) -> bool {
+        let key = src as *const Source;
+        if let Some(&cached) = self.uniform_src_memo.borrow().get(&key) {
+            return cached;
+        }
+        let uniform = match src {
+            Source::Phi { block, args } => {
+                let wb = self.cached_whole_blocks();
+                let all_preds_whole = self.x.p.blocks[*block]
+                    .preds
+                    .iter()
+                    .all(|&pred| wb.is_some_and(|w| w.get(pred).copied().unwrap_or(false)));
+                all_preds_whole && args.iter().all(|a| self.source_is_lane_uniform(a))
+            }
+            Source::Select { args, .. } => args.iter().all(|a| self.source_is_lane_uniform(a)),
+            Source::Loaded { load, .. } => !self.x.res.waterfall.loads.contains(load),
+            Source::Built { .. } | Source::Constant(_) => true,
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+        };
+        self.uniform_src_memo.borrow_mut().insert(key, uniform);
+        uniform
+    }
+
+    /// Returns `true` iff `src` + `inst` access a fixed descriptor-table slot
+    /// classified as raw 16-bit integer/half typed buffer traffic.
+    fn is_half16_typed_table_access(&self, src: &Source, inst: &Inst) -> bool {
+        super::typed_int::fixed_table_slot(self.x.native, &self.scalar, src).is_some_and(|slot| {
+            self.half16_places.contains(&slot)
+                && super::typed_int::is_half16_typed_op(self.x.p, &self.uses, inst)
+        })
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -8408,7 +8640,8 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let nonunif = self.rq_active_handle.is_some();
+                let nonunif = self.rq_active_handle.is_some()
+                    || (host_max_wave() < 64 && !self.source_is_lane_uniform(src));
                 let phi = if nonunif {
                     phi
                 } else {
@@ -8434,7 +8667,8 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let nonunif = self.rq_active_handle.is_some();
+                let nonunif = self.rq_active_handle.is_some()
+                    || (host_max_wave() < 64 && !self.source_is_lane_uniform(src));
                 let index = if nonunif {
                     index
                 } else {
@@ -9485,13 +9719,22 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // Emits `fdiv arcp 1.0, a` (FastMathFlags AllowReciprocal), which
-                // compiles directly to hardware `v_rcp_f32` (1 ULP) instead of a
-                // 10-instruction full division sequence.
+                // On Wave64 (AMD), `fdiv arcp 1.0, a` lowers to hardware `v_rcp_f32`
+                // (~1 ULP). On Wave32 (NVIDIA), `MUFU.RCP` can drift up to ~2.5 ULP;
+                // when the reciprocal feeds an integer quantization (`ceil`, `floor`,
+                // `trunc`, `cvt_*_f32`), refine `1.0 / a` to exact round-to-nearest.
                 let raw = self.raw_fsrc_float(inst, 0);
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.fdiv_arcp(c, one, a);
+                let r = if host_max_wave() < 64
+                    && name == "v_rcp_f32"
+                    && self.is_rcp_quantized(inst)
+                {
+                    let q = self.s.m.bin(c, Bin::SDiv, one, a);
+                    self.refine_rcp_nearest(a, q)
+                } else {
+                    self.s.m.fdiv_arcp(c, one, a)
+                };
                 if v.omod == 0 && !v.clamp && Self::sdwa_dst(inst).is_none() {
                     if self.div_scale_den.contains_key(&a) {
                         self.div_rcp0.insert(r, a);
@@ -12987,41 +13230,50 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let is_half_uint = typed && self.is_half16_typed_table_access(src, inst);
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
             if d16 {
-                // shortcut: d16 data is taken as f16 (integer formats would
-                // keep 16 bits), widened for the 32-bit float store.
                 let mut wide = Vec::new();
+                let k16 = self.s.m.i32(16);
+                let low16 = self.s.m.i32(0xFFFF);
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
                     if k % 2 == 1 {
-                        let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
-                    let f32t = self.s.t.f32;
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    wide.push(self.as_int(f));
+                    if is_half_uint {
+                        wide.push(self.s.m.bin(c, Bin::And, x, low16));
+                    } else {
+                        let f32t = self.s.t.f32;
+                        let f = self
+                            .s
+                            .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                        wide.push(self.as_int(f));
+                    }
                 }
                 vals = wide;
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                for x in vals {
-                    args.push(self.as_float(x));
+                if is_half_uint {
+                    args.push(self.handle(site, src, false, (10 | u, 0x405))?);
+                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                    args.extend(vals);
+                    (69, "bufferStore.i32")
+                } else {
+                    args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                    for x in vals {
+                        args.push(self.as_float(x));
+                    }
+                    (69, "bufferStore.f32")
                 }
-                (69, "bufferStore.f32")
             } else {
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
@@ -13091,16 +13343,30 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                b,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            if is_half_uint {
+                let h = self.handle(site, src, false, (10 | u, 0x405))?;
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                self.s.op(
+                    b,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    ret,
+                    68,
+                    &[h, index, iu],
+                )
+            } else {
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                self.s.op(
+                    b,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, index, iu],
+                )
+            }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -13148,16 +13414,20 @@ impl<'a> Lower<'a> {
         };
         let mut loaded = Vec::new();
         if d16 {
-            // Two f16 channels per VGPR (an odd last high half 0).
+            // Two 16-bit channels per VGPR (odd last high half 0).
             let k16 = self.s.m.i32(16);
+            let low16 = self.s.m.i32(0xFFFF);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                    let f = self.s.m.extract(b, r, ch);
-                    let h = self
-                        .s
-                        .op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                    let raw_ch = self.s.m.extract(b, r, ch);
+                    let h = if is_half_uint {
+                        self.s.m.bin(b, Bin::And, raw_ch, low16)
+                    } else {
+                        self.s
+                            .op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[raw_ch])
+                    };
                     x = Some(match x {
                         Some(hi) => {
                             let hi = self.s.m.bin(b, Bin::Shl, hi, k16);
@@ -13171,7 +13441,7 @@ impl<'a> Lower<'a> {
         } else {
             for k in 0..count {
                 let x = self.s.m.extract(b, r, k);
-                let x = self.as_int(x);
+                let x = if is_half_uint { x } else { self.as_int(x) };
                 loaded.push((x, zero));
             }
         }
@@ -14484,5 +14754,92 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// Pure CPU reference matching [`Lower::refine_rcp_nearest`] bit-for-bit.
+    fn refine_rcp_nearest_bits(a_bits: u32, r_bits: u32) -> u32 {
+        let exp = (a_bits >> 23) & 0xFF;
+        if exp == 0 || exp > 251 {
+            return r_bits;
+        }
+        let ma = (a_bits & 0x007F_FFFF) | 0x0080_0000;
+        let mr0 = (r_bits & 0x007F_FFFF) | 0x0080_0000;
+        let d0 = ma.wrapping_mul(mr0) as i32;
+        let abs_r = f32::from_bits(r_bits & 0x7FFF_FFFF);
+        let pow2_e = f32::from_bits(a_bits & 0x7F80_0000);
+        let inv_ma = (abs_r * pow2_e) * f32::from_bits(0x3400_0000);
+        let est = ((d0 as f32) * inv_ma).round_ties_even() as i32;
+        let rb = r_bits.wrapping_sub(est as u32);
+        let mr1 = (rb & 0x007F_FFFF) | 0x0080_0000;
+        let d1 = ma.wrapping_mul(mr1) as i32;
+        let twice_d1 = d1.wrapping_shl(1);
+        let ma_s = ma as i32;
+        let step: i32 = if twice_d1 > ma_s {
+            -1
+        } else if twice_d1 < -ma_s {
+            1
+        } else {
+            0
+        };
+        rb.wrapping_add(step as u32)
+    }
+
+    #[test]
+    fn refine_rcp_nearest_recovers_exact_ieee_reciprocal_across_perturbations() {
+        let mut samples: Vec<f32> = vec![
+            1.0,
+            -1.0,
+            2.0,
+            0.5,
+            3.0,
+            -3.0,
+            7.0,
+            10.0,
+            1280.0,
+            2560.0,
+            1440.0,
+            1920.0,
+            1080.0,
+            3840.0,
+            2160.0,
+            f32::from_bits(0x3F80_0001), // 1.0 + 1 ULP
+            f32::from_bits(0x3F7F_FFFF), // 1.0 - 1 ULP
+            f32::from_bits(0x4000_0001), // 2.0 + 1 ULP
+            f32::from_bits(0x3FFF_FFFF), // 2.0 - 1 ULP
+            f32::from_bits(0xBF80_0001), // -1.0 - 1 ULP
+            f32::from_bits(0xBF7F_FFFF), // -1.0 + 1 ULP
+            f32::from_bits(0x0080_0000), // smallest normal (exp=1)
+            f32::from_bits(0x7D80_0000), // exp=251
+            f32::from_bits(0x7DFF_FFFF), // max exp=251
+        ];
+        // Deterministic pseudo-random coverage across normal exponents 1..=251.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..4096 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let sign = ((rng >> 63) as u32) << 31;
+            let exp = 1 + ((rng >> 23) as u32 % 251);
+            let frac = (rng as u32) & 0x007F_FFFF;
+            samples.push(f32::from_bits(sign | (exp << 23) | frac));
+        }
+        for a in samples {
+            let exact = ((1.0f64 / f64::from(a)) as f32).to_bits();
+            let a_bits = a.to_bits();
+            // Perturb host quotient by -3..=+3 ULPs (wider than NVIDIA MUFU.RCP 2.5 ULP).
+            for delta in -3i32..=3 {
+                let approx = exact.wrapping_add(delta as u32);
+                let got = refine_rcp_nearest_bits(a_bits, approx);
+                assert_eq!(
+                    got, exact,
+                    "a={a} ({a_bits:#010x}) delta={delta} approx={approx:#010x} got={got:#010x} exact={exact:#010x}"
+                );
+            }
+        }
+        // Special / out-of-range exponents pass through unchanged.
+        for special in [0.0f32, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7E00_0000)] {
+            let r_dummy = 0x1234_5678u32;
+            assert_eq!(refine_rcp_nearest_bits(special.to_bits(), r_dummy), r_dummy);
+        }
     }
 }

@@ -14,22 +14,22 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.1`)
+## Release Notes (`0.0.2`)
 
-### doomsday 0.0.1 Release Announcement
+### doomsday 0.0.2 Release Announcement
 
-- **Vehicle Engine Audio Fixed**: Restored muffled vehicle engine audio layers during driving; feedback from real-world listening is welcome.
-- **4K Bottom Bright Spots / Striping Fixed**: Resolved bright spots and striping artifacts along the bottom edge at 4K (`3840×2160`) resolution.
-- **Full Native Keyboard & Mouse + In-Game Native Settings**: Full native KBM support covering on-foot movement, aiming/shooting, vehicles, interaction, world map pan/zoom, cutscene skip, and vector PC keycap prompt icons. All sensitivity, invert-Y, prompt icon, and custom keybind settings are integrated directly into the game's native **Settings → Controls → Keyboard & Mouse** page (no separate overlay), playable end-to-end without a controller.
-- **Global 1 ms High-Resolution System Timer**: Enabled globally to mitigate 42 FPS frame-pacing sawtooth, slow NPC cadence, and audio stutter on systems running at the default 15.625 ms timer tick (*Note: the development machine could not reproduce the 15.625 ms environment, so real-world impact awaits confirmation from players on clean systems*).
-- **GPU & VRAM Notice**: **NVIDIA GPUs still cannot reliably enter gameplay** (you may experiment at your own discretion, but loading timeouts, multi-second stutters, visual artifacting, or rendering corruption may occur; this release adds prewarm diagnostics while fixes remain in progress). **8 GB VRAM remains below the 12 GB minimum specification and is not yet adapted** (higher resolutions may stutter or exit; try selecting 1080p).
-- **Upgrading & Feedback**: Releases now use pure numeric semantic versioning starting at `0.0.1`. Existing installs (including `bf4b935`) can upgrade directly via **Check for Updates / Restart to Update** in the launcher, or by extracting the new release archive over the launcher folder (saves and preferences are preserved; because PC keycap icons and shaders were updated, original file verification and movies are automatically skipped while base archives, textures, shaders, and PSO prewarming refresh). Press `F10` in-game for the performance OSD, `F9` to mark issues with automatic video/telemetry capture, and use **Export Logs** in the launcher when reporting bugs (never upload original game files or saves).
+- **NVIDIA Facial Blendshape & Dark-Patch / Block Artifact Fixes**: Reworked offline 16-bit integer typed-buffer lowering, Wave32 pixel-shader heap descriptor uniformity (`nonUniformIndex` / `LKI-05` gating), Wave32 `v_rcp_f32` precision refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding (*Note: the development machine has no NVIDIA GPU, so real-world visual and performance improvements await confirmation from NVIDIA players after upgrading to `0.0.2`*).
+- **Vehicle / Driving Crash Fix**: Resolved a sporadic crash caused by concurrent compute buffer corruption in certain vehicle and driving scenes.
+- **Lower F9 Replay Recording Overhead & VRAM-Adaptive RTAS Cache**: Continuous F9 replay recording now hardware-downscales to 720p / 30 fps (skipping menu/pause screens) while keeping lossless native-resolution `F9` screenshots; static ray-tracing BLAS standby budgets now scale automatically with GPU VRAM capacity to relieve pressure on 12 GB GPUs.
+- **Improved Zero-Setup Feedback Export**: When encountering non-moving lips, dark patches, visual glitches, or severe frame drops, simply press `F9` in-game and click **Export Logs** in the launcher after exiting — raw native screenshots, 720p replay clips, and GPU pass timing snapshots (including automatic low-FPS snapshots) are packed automatically with no environment variables or extra setup required.
+- **Ongoing Compatibility Notice**: NVIDIA GPUs remain under active adaptation and may still experience loading timeouts, stutters, visual glitches, or rendering errors; **8 GB VRAM remains below the 12 GB minimum specification and is not yet adapted** (try selecting 1080p); real-world improvement of the `0.0.1` 1 ms system timer on 42 FPS frame-pacing sawtooth still awaits confirmation on clean systems.
+- **Upgrading**: Existing installs (`0.0.1` and older) can upgrade directly via **Check for Updates / Restart to Update** in the launcher, or by extracting the new archive over the launcher directory (saves and preferences are preserved; only shader compilation, PSO prewarming, and relinking refresh while original file verification, textures, and movies are skipped automatically; never upload original game files or saves when reporting issues).
 
 ---
 
-## System Requirements (as of `0.0.1`)
+## System Requirements (as of `0.0.2`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.1`** (`v0.0.1`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.2`** (`v0.0.2`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -53,12 +53,12 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
   - **8 GB VRAM GPUs (e.g., RX 9060 XT 8 GB) are below the minimum specification and not yet adapted**: at 1440p default max settings, VRAM demand exceeds the local budget and spills into shared system memory/pagefile, which can cause severe stuttering, visual glitches, or forced memory-protection termination (`0xDEAD0001`). The game does not automatically downgrade quality; 8 GB VRAM users may try selecting 1080p in the launcher dropdown, but stability is not guaranteed.
 - **System RAM**: Measured 3D steady-state working set is **~10.7–13.1 GiB** with virtual commit peaks of **~22.5–24.6 GiB**. **16 GB RAM is the minimum and 32 GB+ is recommended** (8 GB VRAM + 16 GB RAM systems have been observed hitting commit limits and being terminated by memory protection after VRAM spill; 16 GB users must keep ≥ 16 GB system pagefile enabled and close heavy background applications).
 
-### 2. NVIDIA GPUs (Notice: Cannot Reliably Enter Gameplay)
+### 2. NVIDIA GPUs (In Progress: Unverified on NVIDIA Hardware — Usability Not Guaranteed)
 
-- **Current Status**: As of **`0.0.1`**, NVIDIA GPUs **still cannot reliably enter gameplay** (real-hardware reports confirmed Wave32 hangs are gone, but first-run shader prewarming does not yet keep subsequent launches warm, so loading timeouts or multi-second stutters/freezes still occur).
-- **Changes Included in `0.0.1` (Diagnostics Only — Not Yet Fixed)**: This release adds stratified prewarm self-checks, blackbox cache auditing, and driver shader-cache diagnostics to isolate the root cause, but because the development machine lacks an NVIDIA GPU, **NVIDIA GPUs remain unverified and unfixed**.
-- **Experimentation Risk Warning**: If you have a GeForce RTX 20 / 30 / 40 / 50 series GPU (driver ≥ 531.18) and wish to experiment (e.g., launching multiple times, setting **Shader Cache Size** to **Unlimited** in NVIDIA Control Panel), you may try at your own discretion, but **usability is explicitly not guaranteed** — you may encounter **visual artifacting, rendering corruption, black screens, multi-second freezes/stutters, loading timeouts, or crashes**.
-- **Progress & Feedback**: NVIDIA fixes remain underway with no ETA. Feedback packages exported from the launcher are welcome in [Issues](https://github.com/Native-Game-S/doomsday/issues) (note that diagnostic logs may include local paths and memory excerpts — review before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
+- **Current Status**: As of **`0.0.2`**, some NVIDIA GPUs (such as RTX 4070) have been reported to enter the 3D world, though visual corruption and performance bottlenecks remain; other models or drivers may still encounter loading timeouts or multi-second freezes.
+- **Changes Included in `0.0.2` (Awaiting Real-Hardware Confirmation)**: This release adds offline shader and descriptor fixes targeting reported RTX 4070 non-moving lips and dark character patches/blocks, lightweight 720p/30fps F9 replay recording, VRAM-adaptive RTAS BLAS caching, and automatic F9/low-FPS GPU pass timing snapshots. Because the development machine lacks an NVIDIA GPU, **all NVIDIA visual and performance changes remain unverified on NVIDIA hardware and require player retesting on `0.0.2`**.
+- **Experimentation Risk Warning**: If you have a GeForce RTX 20 / 30 / 40 / 50 series GPU (driver ≥ 531.18) and wish to test and report feedback, you may try at your own discretion, but **usability and smooth performance are explicitly not guaranteed** — you may still encounter **visual artifacting, rendering corruption, black screens, multi-second freezes/stutters, loading timeouts, or crashes**.
+- **Progress & Feedback**: Press `F9` in-game whenever you see rendering issues or severe frame drops, then click **Export Logs** in the launcher and submit the package in [Issues](https://github.com/Native-Game-S/doomsday/issues) (diagnostic logs may include local paths and memory excerpts — review before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
 
 ### 3. Intel / Other GPUs
 
@@ -68,7 +68,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1), including `doomsday-0.0.1.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2), including `doomsday-0.0.2.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -149,9 +149,12 @@ Output binary: `target/release/shader_compiler.exe`. Offline DXIL validation and
 # CLI crate tests
 cargo test --release --locked -p shader_compiler
 
-# Targeted tests for ExecuteIndirect fix and Wave32 lane-pair equivalence
+# Targeted tests for ExecuteIndirect, Wave32 equivalence, 16-bit typed-int buffers, rcp precision, and Wave32 uniform folding
 cargo test --release --locked -p gfx10_dxil ei_fold
 cargo test --release --locked -p gfx10_dxil wave32_equiv
+cargo test --release --locked -p gfx10_dxil typed_int
+cargo test --release --locked -p gfx10_dxil refine_rcp_nearest
+cargo test --release --locked -p gfx10_dxil wave32_uniform_table
 
 # Full translator library test suite (skips tests requiring shaders.rpf by default;
 # Note: 26 legacy upstream valu_tests / wave64_tests still expect an older root-input
@@ -179,7 +182,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-fe9a88b` (`seq=680`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | Added bundled D3D12 Agility SDK 1.621.0; `tools/shader_compiler.exe` unchanged. |
 | `doomsday-fe9eb24` (`seq=685`) | `46607B6FF56F8969FFECB02117633AD4A8AC22AD214A0EFA1B9F75A809802140` | [`shader-compiler-ff93564`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-ff93564) | Added generic Wave32 lane-pair lowering and pre-barrier early-out stripping (`lane_pairs.rs`, `wave32_audit.rs`, `wave32_equiv_tests.rs`). |
 | `doomsday-bf4b935` (`seq=695`) | `8093F9530B85E85533F7F3C5E4F4D1048E6DC5C8B8D842C160FBB2EADC8074BD` | [`shader-compiler-56d553e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-56d553e) | Added `ei_fold::ProducerMeshTessCalcChunkOffsets` fixing indirect `DispatchMesh` args `(X,0,0) -> (X,1,1)` (black terrain/rock fix). |
-| **`doomsday-0.0.1`** (`seq=723`, [`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)) | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | Added 4K `>65535` dispatch folding, 9-bit `tileY` widening, and fixed `lane_pairs.rs` Wave32 `apply_ei_fold` invocation (4K bottom bright-spot & dispatch fixes). |
+| `doomsday-0.0.1` (`seq=723`, [`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)) | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | Added 4K `>65535` dispatch folding, 9-bit `tileY` widening, and fixed `lane_pairs.rs` Wave32 `apply_ei_fold` invocation (4K bottom bright-spot & dispatch fixes). |
+| **`doomsday-0.0.2`** (`seq=730`, [`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Added 16-bit integer typed-buffer lowering (`typed_int.rs`), Wave32 PS `nonUniformIndex` & `LKI-05` gating, Wave32 `v_rcp_f32` IEEE refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding. |
 
 ---
 

@@ -96,6 +96,7 @@ mod sampler;
 pub(crate) mod shader;
 pub(crate) mod smh_time_reparam;
 pub(crate) mod trailmap_stochastic_round;
+mod typed_int;
 pub(crate) mod weathering_stochastic_round;
 pub(crate) mod windnew_wake_dt;
 mod t2_depth_upscale;
@@ -130,7 +131,8 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_EI_ARGS, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_RTAS, SLOT_RTAS_INST_META, SLOT_RTAS_POS_POOL, TYPED_NULL_SLOTS,
     USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    null_desc_offset_for_props, set_view_heap_limit, view_heap_limit,
+    null_desc_offset_for_props, null_desc_offset_for_props_full, set_view_heap_limit,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
