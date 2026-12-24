@@ -101,11 +101,11 @@ enum FloatInput {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(crate) struct Tree {
+    pub(crate) order: Vec<usize>,
+    pub(crate) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(crate) preds: Vec<Vec<usize>>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -414,6 +414,22 @@ impl Module {
                 break;
             }
         }
+        if passes & (FOLD | REUSE | DEAD) == (FOLD | REUSE | DEAD)
+            && self.collapse_pure_any_load_dags()
+        {
+            self.drop_dead();
+            for _ in 0..4 {
+                let mut changed = self.merge(passes);
+                changed |= self.prune();
+                if !changed {
+                    break;
+                }
+            }
+            self.drop_dead();
+            if self.fold_empty_edges() {
+                self.drop_dead();
+            }
+        }
         self.localize_heap_handles();
         if self.fold_empty_edges() && passes & DEAD != 0 {
             self.drop_dead();
@@ -582,8 +598,12 @@ impl Module {
     /// the exact basic block that consumes it, never shares one raw heap handle
     /// across distinct `annotateHandle` properties, and gives non-entry
     /// `dx.op.getDimensions` calls a dedicated `nonUniformIndex = true` heap
-    /// handle. AMD RDNA4's `amdxc64.dll` compiler null-dereferences at `0x8`
-    /// when `getDimensions` runs inside divergent control flow on a
+    /// handle (except when the handle is already wave-uniform inside an
+    /// explicit waterfall loop governed by `waveReadLaneFirst.i32`, where
+    /// forcing `nonUniformIndex = true` creates a contradictory nested
+    /// waterfall that crashes AMD RDNA2 `amdxc64.dll` `32.0.21045` SC PBQP).
+    /// AMD RDNA4's `amdxc64.dll` compiler null-dereferences at `0x8` when
+    /// non-waterfall `getDimensions` runs inside divergent control flow on a
     /// `nonUniformIndex = false` heap handle or when dynamic heap handles cross
     /// basic blocks.
     pub(crate) fn localize_heap_handles(&mut self) {
@@ -608,6 +628,9 @@ impl Module {
                 }
             }
         }
+        let waterfall_wfs = wf_fn
+            .map(|wf| self.collect_waterfall_first_lanes(wf, &def_block))
+            .unwrap_or_default();
         let mut changed = false;
         let num_blocks = self.blocks.len();
         for b in 0..num_blocks {
@@ -649,26 +672,44 @@ impl Module {
                         }
                         let mut heap_args = heap_args.clone();
                         if is_divergent_get_dim && heap_args.len() == 4 {
-                            // OI-006 (+0xe8f875, same-block) & OI-008 (+0xb96e2b, cross-block):
-                            // In pixel shaders, LKI-05 wraps dynamic heap indices in
-                            // `waveReadLaneFirst.i32`. Whether a uniform (`nonUniformIndex = false`)
-                            // `sample*` / `load*` handle shares the exact clamped SSA value in the
-                            // same block (OI-006) or emits its own `waveReadLaneFirst.i32(%x)` on
-                            // the same underlying `%x` in a dominated block that `amdxc64.dll` GVN
-                            // unifies (OI-008, e.g. `PS_AlphaPrepass_Fire`), `amdxc64.dll` proves
-                            // the `getDimensions` index wave-uniform, ignores `nonUniformIndex = true`,
-                            // merges the descriptors, and crashes with `0xC0000005`. Re-clamping the
-                            // pre-`waveReadLaneFirst` index for all pixel-shader divergent (`b != 0`)
-                            // `getDimensions` handles keeps every `sample*` / `load*` handle on its
-                            // `LKI-05` first-lane index while preventing descriptor merging.
-                            if self.pixel
-                                && let Some(wf) = wf_fn
-                                && let Some(raw_clamped) =
-                                    self.peel_wave_first_lane(heap_args[1], wf, &mut new_body, 5)
-                            {
-                                heap_args[1] = raw_clamped;
+                            // RDNA2 PBQP guard: when `lower.rs` emitted a uniform
+                            // (`nonUniformIndex = false`) `getDimensions` handle inside
+                            // an explicit waterfall loop whose index derives from that
+                            // loop's `waveReadLaneFirst.i32`, all active lanes in the
+                            // iteration share the exact scalarized index. Forcing
+                            // `nonUniformIndex = true` here instructs `amdxc64` to emit
+                            // a redundant nested waterfall on an already-scalar SGPR
+                            // index, crashing RDNA2 `32.0.21045` SC PBQP (`+0xD5AAB0` /
+                            // `+0xD5AE70`, `from_spill`/`pbqp_pre_color`) with 0xC0000005.
+                            let is_waterfall_uniform = heap_args[3] != t_bool
+                                && !waterfall_wfs.is_empty()
+                                && self.value_uses_any(heap_args[1], &waterfall_wfs, 8);
+                            if !is_waterfall_uniform {
+                                // OI-006 (+0xe8f875, same-block) & OI-008 (+0xb96e2b, cross-block):
+                                // In pixel shaders, LKI-05 wraps dynamic heap indices in
+                                // `waveReadLaneFirst.i32`. Whether a uniform (`nonUniformIndex = false`)
+                                // `sample*` / `load*` handle shares the exact clamped SSA value in the
+                                // same block (OI-006) or emits its own `waveReadLaneFirst.i32(%x)` on
+                                // the same underlying `%x` in a dominated block that `amdxc64.dll` GVN
+                                // unifies (OI-008, e.g. `PS_AlphaPrepass_Fire`), `amdxc64.dll` proves
+                                // the `getDimensions` index wave-uniform, ignores `nonUniformIndex = true`,
+                                // merges the descriptors, and crashes with `0xC0000005`. Re-clamping the
+                                // pre-`waveReadLaneFirst` index for all pixel-shader divergent (`b != 0`)
+                                // `getDimensions` handles keeps every `sample*` / `load*` handle on its
+                                // `LKI-05` first-lane index while preventing descriptor merging.
+                                if self.pixel
+                                    && let Some(wf) = wf_fn
+                                    && let Some(raw_clamped) = self.peel_wave_first_lane(
+                                        heap_args[1],
+                                        wf,
+                                        &mut new_body,
+                                        5,
+                                    )
+                                {
+                                    heap_args[1] = raw_clamped;
+                                }
+                                heap_args[3] = t_bool;
                             }
-                            heap_args[3] = t_bool;
                             let new_heap_id = self.insts.len() as u32;
                             self.insts.push(super::Inst {
                                 ty: heap_ty,
@@ -728,6 +769,76 @@ impl Module {
         }
         if changed {
             self.drop_dead();
+        }
+    }
+
+    /// Collects every `dx.op.waveReadLaneFirst.i32(118, lane_val)` instruction
+    /// that governs a waterfall loop back-edge (`br i1 cond, t, f` where `t` or `f`
+    /// jumps back to the block defining the `waveReadLaneFirst`, and `cond` compares
+    /// that `waveReadLaneFirst` against `lane_val`, directly or via boolean combinators).
+    fn collect_waterfall_first_lanes(&self, wf_fn: u32, def_block: &[usize]) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        for blk in &self.blocks {
+            let Some(Term::CondBr(cond, t, f)) = blk.term else {
+                continue;
+            };
+            let mut work = vec![(cond, 6u8)];
+            while let Some((v, depth)) = work.pop() {
+                let V::Inst(id) = v else { continue };
+                match self.insts[id as usize].op {
+                    Op::Cmp(p, a, b) if p == pred::EQ || p == pred::NE => {
+                        for (cand, other) in [(a, b), (b, a)] {
+                            if let V::Inst(wf_id) = cand
+                                && let Op::Call(cf, ref args) = self.insts[wf_id as usize].op
+                                && cf == wf_fn
+                                && args.len() == 2
+                                && args[1] == other
+                            {
+                                let wf_blk =
+                                    def_block.get(wf_id as usize).copied().unwrap_or(usize::MAX);
+                                if wf_blk == t || wf_blk == f {
+                                    out.insert(wf_id);
+                                }
+                            }
+                        }
+                    }
+                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) if depth > 0 => {
+                        work.push((a, depth - 1));
+                        work.push((b, depth - 1));
+                    }
+                    Op::Select(c, a, b) if depth > 0 => {
+                        work.push((c, depth - 1));
+                        work.push((a, depth - 1));
+                        work.push((b, depth - 1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` iff `v` derives its scalar value from any instruction ID in
+    /// `targets` through pure index arithmetic/clamping within `depth` hops.
+    fn value_uses_any(&self, v: V, targets: &HashSet<u32>, depth: u8) -> bool {
+        let V::Inst(id) = v else { return false };
+        if targets.contains(&id) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        match self.insts[id as usize].op {
+            Op::Bin(_, a, b) | Op::BinStrict(_, a, b) => {
+                self.value_uses_any(a, targets, depth - 1)
+                    || self.value_uses_any(b, targets, depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                self.value_uses_any(a, targets, depth - 1)
+                    || self.value_uses_any(b, targets, depth - 1)
+            }
+            Op::Cast(_, a) => self.value_uses_any(a, targets, depth - 1),
+            _ => false,
         }
     }
 
@@ -819,7 +930,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(crate) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -7335,5 +7446,80 @@ mod tests {
             })
         });
         assert!(!still_uses_sel_in_branches, "partial sinking must bypass `sel` inside branches feeding a `g`-guarded merge phi");
+    }
+
+    #[test]
+    fn localize_heap_handles_preserves_uniform_get_dimensions_inside_waterfall_loop() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let wf_blk = s.m.new_block();
+        let non_wf_blk = s.m.new_block();
+        let exit_blk = s.m.new_block();
+        let (i32t, void) = (s.t.i32, s.t.void);
+        let (k0, k4, k5, k8) = (s.m.i32(0), s.m.i32(4), s.m.i32(5), s.m.i32(8));
+        let mask1 = s.m.i8(1);
+        let iu = s.m.undef(i32t);
+        let uav = s.root_uav_handle(0);
+        let dims_ty = s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+
+        // Load a per-lane dynamic index in entry.
+        let tid = s.op(entry, "threadIdInGroup.i32", super::Attr::ReadNone, i32t, 95, &[k0]);
+        let byte_off = s.m.bin(entry, super::Bin::Shl, tid, k5);
+        s.m.terminate(entry, super::Term::Br(wf_blk));
+
+        // 1) Explicit waterfall self-loop (`preds = %wf_blk, %entry`):
+        //    waveReadLaneFirst(byte_off) -> icmp eq -> lshr 5 -> Texture1D getDimensions (uniform=false).
+        let wf = s.op(wf_blk, "waveReadLaneFirst.i32", super::Attr::NoUnwind, i32t, 118, &[byte_off]);
+        let done = s.m.cmp(wf_blk, super::pred::EQ, wf, byte_off);
+        let slot_wf = s.m.bin(wf_blk, super::Bin::LShr, wf, k5);
+        let h_wf = s.heap_handle_ex(wf_blk, slot_wf, false, false, (1, 0x409), true, true);
+        let d_wf = s.op(wf_blk, "getDimensions", super::Attr::ReadOnly, dims_ty, 72, &[h_wf, k0]);
+        let w_wf = s.m.extract(wf_blk, d_wf, 0);
+        s.m.terminate(wf_blk, super::Term::CondBr(done, non_wf_blk, wf_blk));
+
+        // 2) Non-waterfall divergent block (`b != 0`):
+        //    uniform getDimensions MUST still be promoted to `nonUniformIndex = true` (RDNA4 guard).
+        let slot_div = s.m.bin(non_wf_blk, super::Bin::LShr, byte_off, k5);
+        let h_div = s.heap_handle_ex(non_wf_blk, slot_div, false, false, (4, 0x409), true, true);
+        let d_div = s.op(non_wf_blk, "getDimensions", super::Attr::ReadOnly, dims_ty, 72, &[h_div, k0]);
+        let w_div = s.m.extract(non_wf_blk, d_div, 0);
+        s.m.terminate(non_wf_blk, super::Term::Br(exit_blk));
+
+        s.op(exit_blk, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k0, iu, w_wf, iu, iu, iu, mask1, k4]);
+        s.op(exit_blk, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k8, iu, w_div, iu, iu, iu, mask1, k4]);
+        s.m.terminate(exit_blk, super::Term::Ret);
+
+        s.m.optimise(ALL);
+
+        let heap_fn = s.m.func_ids["dx.op.createHandleFromHeap"];
+        let ann_fn = s.m.func_ids["dx.op.annotateHandle"];
+        let gdim_fn = s.m.func_ids["dx.op.getDimensions"];
+        let t_bool = s.m.bool(true);
+        let f_bool = s.m.bool(false);
+
+        let mut wf_nu = None;
+        let mut div_nu = None;
+        for (bi, blk) in s.m.blocks.iter().enumerate() {
+            for &id in &blk.body {
+                if let super::Op::Call(f, ref args) = s.m.insts[id as usize].op
+                    && f == gdim_fn
+                    && let super::V::Inst(ai) = args[1]
+                    && let super::Op::Call(af, ref aargs) = s.m.insts[ai as usize].op
+                    && af == ann_fn
+                    && let super::V::Inst(hi) = aargs[1]
+                    && let super::Op::Call(hf, ref hargs) = s.m.insts[hi as usize].op
+                    && hf == heap_fn
+                {
+                    if bi == wf_blk {
+                        wf_nu = Some(hargs[3]);
+                    } else if bi == non_wf_blk {
+                        div_nu = Some(hargs[3]);
+                    }
+                }
+            }
+        }
+        assert_eq!(wf_nu, Some(f_bool), "waterfall-loop getDimensions must keep nonUniformIndex = false (RDNA2 PBQP guard)");
+        assert_eq!(div_nu, Some(t_bool), "non-waterfall divergent getDimensions must still promote to nonUniformIndex = true (RDNA4 guard)");
     }
 }

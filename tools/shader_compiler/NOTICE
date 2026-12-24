@@ -33,6 +33,12 @@ Summary of Prominent Modifications (per GPL-3.0 §5(a))
   `waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, and
   dominator-tree `phi` / partial-use guarded-select sinking
   (`opt.rs::sink_guarded_selects`).
+- Generic self-verifying pure-read decision-DAG collapsing pass
+  (`bitcode/dag_collapse.rs`) eliminating VGPR spilling and shader-compile
+  blowup on large acyclic early-exit OR decision DAGs.
+- Explicit waterfall-loop `getDimensions` uniformity preservation in
+  `opt.rs::localize_heap_handles()` preventing AMD RDNA2 (`32.0.21045`)
+  SC PBQP compiler crashes while preserving non-waterfall handle isolation.
 - Removal of unused Vulkan SPIR-V backend (`src/spirv/`).
 
 Process-Isolation Boundary

@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub mod census;
+pub mod dag_collapse;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
