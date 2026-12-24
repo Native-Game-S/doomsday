@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.8`)**: installable; 3D free roam and driving work. Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 4 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.9`)**: installable; 3D free roam and driving work. Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
@@ -22,25 +22,26 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.8`)
+## Release Notes (`0.0.9`)
 
-### doomsday 0.0.8 Update (Audio Stutter & Cutscene Slow-Motion Fix + Cross-Vendor Performance Optimization)
+### doomsday 0.0.9 Update (General Performance Optimization R2: CPU/Render & Wave32 Gains, Non-ReBAR VRAM Optimization, First-Run Shader Compile Stability)
 
-- **Fixed Audio Stuttering/Tearing & Cutscene Slow-Motion (Zero Audio Quality Loss)**:
-  - Rebuilt convolution reverb with native AVX2+FMA SIMD and an independent async worker pool, offloaded Opus decoding to a native async pool, eliminated per-frame XMA2 heap allocations, replaced coarse mixer sleep with high-resolution deadline catch-up pacing, and clamped 14-thread thread-group affinity masks for 6-core/12-thread CPUs;
-  - **Verified**: RTX 4060 Ti 16 GB + i5-12490F (Win10 22H2) restores exact **`1.00×`** cutscene playback speed with zero spatial audio underruns in cutscenes and driving; RX 9070 (Win11) achieves zero audio underruns across downtown roaming and cutscenes (dense downtown peak on 6-core/12-thread CPUs retains `<0.6%` minor residual skips; subjective speaker/headphone listening on a visible desktop remains to be confirmed).
-- **Cross-Vendor Performance & Smoothness Improvements (Zero Quality/Resolution Downgrade)**:
-  - Merged redundant command-list Enhanced Barriers (~50% fewer barriers), pruned ~1.98M redundant Wave32 DXIL instructions offline, added dynamic `setMeshOutputCounts` across all 8,765 Mesh Shaders, and freed the CPU core previously saturated by the audio mixer;
-  - **1:1 Native Max Quality (No Upscaling)**: AMD RX 9070 1440p downtown roaming ~**`53 fps`** (1% low frame time `-22%`), driving ~**`50–51 fps`**; NVIDIA RTX 4060 Ti 16 GB (Win10 + i5-12490F) 1440p downtown ~**`23 fps`** (`+30%`, 1% low `-88%`), 1080p downtown ~**`28 fps`** (`+17%`, worst frame spike capped at `82 ms`).
+- **Higher Frame Rates & Smoother Frame Pacing (Zero Quality/Resolution/RT Downgrade)**:
+  - Further optimized CPU main-thread multi-core scheduling, render-thread recording hot paths, and offline Wave32 shader lowering (~995K fewer Wave32 DXIL instructions), improving average frame rate and cutting slow frames across city and driving routes;
+  - **1:1 Native Max Quality (No Upscaling)**: AMD RX 9070 16 GB (Win11) 1440p downtown roaming ~**`56–57 fps`**, driving ~**`52–53 fps`** (`0` frames `>33.3 ms`) with markedly improved 1% low; NVIDIA RTX 4060 Ti 16 GB (Win10 22H2 + i5-12490F) cuts async compute (`Q_COMPUTE`) time by ~**`24%`** and key batch-cull Compute passes by **`37%–98%`**, bringing 1440p driving to ~`50.8 ms` (~`19.7 fps`, 1080p driving ~`25.3 fps`) and 1440p downtown to ~`23.7–24.1 fps`, while halving minor downtown 6-core audio skips (`<0.4%`, `0` in cutscenes & driving).
+- **VRAM Access Optimization for Non-Resizable BAR NVIDIA Systems**:
+  - On systems without Resizable BAR enabled, high-frequency compute buffers (such as `CS_InstanceRotationFixup`) now reside directly in native local VRAM with batched synchronization instead of slow PCIe system memory, reducing affected compute passes by up to **`95%`**.
+- **Fixed First-Run Crash After Shader Updates on NVIDIA**:
+  - Fixed a crash where compiling updated shaders for more than 30 seconds during first load could be erroneously terminated by the legacy console 30-second heartbeat timeout.
 - **Incremental Upgrade & Hardware Scope**:
-  - Existing `0.0.7` users automatically skip ~280 GB of translated assets and all 789 movies, updating only shaders, the game executable, and PSO prewarm;
-  - Verified hardware remains **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**; 12 GB VRAM minimum (RX 6000+ / RTX 20+), 8 GB VRAM is below minimum spec, other AMD/NVIDIA models are not yet individually verified, and Intel GPUs are unsupported.
+  - Existing `0.0.8` users automatically skip ~280 GB of translated assets, all 789 movies, and executable relinking, updating only shaders and PSO prewarm;
+  - Verified hardware remains **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**; 12 GB VRAM minimum (RX 6000+ / RTX 20+), 16 GB VRAM recommended; 8 GB VRAM / older-architecture adaptation and graphics quality options remain on the roadmap; other AMD/NVIDIA models are not yet individually verified and Intel GPUs are unsupported.
 
 ---
 
-## System Requirements (as of `0.0.8`)
+## System Requirements (as of `0.0.9`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.8`** (`v0.0.8`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.9`** (`v0.0.9`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -56,7 +57,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ### 1. AMD GPUs (Currently Playable)
 
-- **Verified Hardware**: Complete 3D gameplay testing has so far been performed only on an **AMD Radeon RX 9070 16 GB** at 2560×1440 native maximum quality (1:1 render scale, no upscaling, uncapped framerate): ~60–70 fps in opening/light scenes and ~44–58 fps during open-world city traversal.
+- **Verified Hardware**: Complete 3D gameplay testing has so far been performed only on an **AMD Radeon RX 9070 16 GB** at 2560×1440 native maximum quality (1:1 render scale, no upscaling, uncapped framerate): ~60–72 fps in opening/light scenes, ~56–57 fps in downtown open-world roaming, and ~52–53 fps while driving.
 - **Architecture & Driver Requirements**: Requires DXR 1.1, Mesh Shaders, D3D12 Enhanced Barriers, Shader Model 6.6, and a 1,000,000-descriptor View Heap (AMD Radeon RX 6000 / RX 7000 / RX 9000 Series; Adrenalin 23.2.1 minimum, latest stable release strongly recommended; RX 5000 and older lack DXR 1.1 and Mesh Shaders). **Other AMD GPU models have not yet been tested.**
 - **OS & Agility SDK**: Requires 64-bit Windows 10 2004 (19041)+ or Windows 11 (Win11 22H2+ recommended). The release package bundles Microsoft's official redistributable D3D12 Agility SDK (`d3d12/D3D12Core.dll` 1.621.0), loaded automatically whenever the driver supports D3D12 Enhanced Barriers.
 - **VRAM & 8 GB GPU Warning**:
@@ -64,10 +65,10 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
   - **8 GB VRAM GPUs (e.g., RX 9060 XT 8 GB) remain below the minimum specification**: dense downtown and multi-zone unload scenes at 1440p default max settings still exceed an 8 GB card's usable local budget by **~0.6–1.4 GiB**, which can spill into shared system memory/pagefile and cause stuttering or forced memory-protection termination (`0xDEAD0001`). The game does not automatically downgrade quality; 8 GB VRAM users may try selecting 1080p and sharing `F9` `mem_ledger.txt` snapshots.
 - **System RAM**: Measured 3D steady-state working set in `0.0.3` is **~7.8–9.5 GiB** (~10.4 GiB after 10 min multi-zone traversal) with steady virtual commit of **~17.6–20.0 GiB** (10-min peak ~24.7 GiB). **16 GB RAM is the minimum and 32 GB+ is recommended** (16 GB users should keep ≥ 16 GB system pagefile enabled and close heavy background applications).
 
-### 2. NVIDIA GPUs (Verified on RTX 4060 Ti 16 GB in `0.0.7`; Wave32 Perf Optimization Ongoing)
+### 2. NVIDIA GPUs (Verified on RTX 4060 Ti 16 GB in `0.0.7`–`0.0.9`)
 
-- **Verified Hardware**: End-to-end verified on **NVIDIA GeForce RTX 4060 Ti 16 GB + Intel Core i5-12490F + Windows 10 22H2 (Driver 560.94)**: ped clothing/skin black blotches & face masks are eliminated, cross-process PSO selfcheck passes `120/120 PASS_FAST`, cold-boot foreground PSO wait dropped `-99.92%` (`55.2 s → 0.04 s`), steady-state 3D `cold_compile = 0`, and local VRAM stays at `~6.7–7.0 GiB`.
-- **Honest 1:1 Native Max-Quality Performance**: At 1:1 native render scale (no upscaler, full hardware RTGI + RT reflections, Series X max quality), RTX 4060 Ti 16 GB open-world steady-state measures **~25–32 fps at 1080p / ~19–23 fps at 1440p / ~12–14 fps at 4K** (`94.1%` GPU busy, reflecting both 128-bit memory bandwidth and Wave32 translation instruction overhead). Mid-range NVIDIA GPUs are recommended to run 1080p for now; dedicated Wave32 shader performance optimization and native upscaler support are planned next.
+- **Verified Hardware**: End-to-end verified on **NVIDIA GeForce RTX 4060 Ti 16 GB + Intel Core i5-12490F + Windows 10 22H2 (Driver 560.94)**: ped clothing/skin black blotches & face masks are eliminated, cross-process PSO selfcheck passes `120/120 PASS_FAST`, cutscenes run at exact `1.00×`, `0.0.9` adds native local VRAM optimization for non-Resizable BAR systems and prevents first-run shader-compile timeout crashes, and local VRAM stays at `~6.4–7.0 GiB`.
+- **Honest 1:1 Native Max-Quality Performance**: At 1:1 native render scale (no upscaler, full hardware RTGI + RT reflections, Series X max quality), RTX 4060 Ti 16 GB open-world steady-state measures **~28–32 fps (city) / ~25 fps (driving) at 1080p, ~23.7–24.1 fps (city) / ~19.7 fps (driving) at 1440p, and ~12–14 fps at 4K** (`Q_COMPUTE` `-24%`, key batch-cull Compute passes `-37%–98%`; 1440p max settings remain primarily bound by 128-bit VRAM bandwidth). Mid-range NVIDIA GPUs are recommended to run 1080p for now; graphics quality options and further optimization remain on the roadmap.
 - **Other Models**: Other GeForce RTX 20 / 30 / 40 / 50 models (driver ≥ 531.18) have not yet been individually tested. Press `F9` in-game if you encounter issues, click **Export Logs**, and share feedback in [Issues](https://github.com/Native-Game-S/doomsday/issues) (review logs for local paths before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
 
 ### 3. Intel / Other GPUs
@@ -78,7 +79,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8), including `doomsday-0.0.8.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9), including `doomsday-0.0.9.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -199,7 +200,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.5` (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 | `doomsday-0.0.6` (`seq=745`, [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 | `doomsday-0.0.7` (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
-| **`doomsday-0.0.8`** (`seq=766`, [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)) | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | Cross-vendor offline passes (OPT2–OPT4): Wave32 static-safe `max_min`/`fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard sinking / dead-half skip / uniform single-evaluation, and dynamic `setMeshOutputCounts` with redundant prologue `emitIndices` elimination across all 8,765 Mesh Shaders. |
+| `doomsday-0.0.8` (`seq=766`, [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)) | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | Cross-vendor offline passes (OPT2–OPT4): Wave32 static-safe `max_min`/`fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard sinking / dead-half skip / uniform single-evaluation, and dynamic `setMeshOutputCounts` with redundant prologue `emitIndices` elimination across all 8,765 Mesh Shaders. |
+| **`doomsday-0.0.9`** (`seq=780`, [`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | General Performance Optimization R2: deep Wave32 `lane_pairs` compiler passes (`mask_bits`/`waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, dominator-tree `phi` & partial-use guarded-select sinking `sink_guarded_selects`, `-995,323` Wave32 instructions). |
 
 ---
 

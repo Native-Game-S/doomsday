@@ -3480,6 +3480,70 @@ impl Module {
             return false;
         }
 
+        // Compute per-block dominating branch facts `(cond, is_true)` so any user
+        // (including memory loads/stores/atomics and phi incoming edges) living under
+        // a dominating `CondBr(c, ...)` that proves `g == want_true` absorbs `select(g, ...)`.
+        let nb = self.blocks.len();
+        let mut inst_block = vec![usize::MAX; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                inst_block[id as usize] = b;
+            }
+        }
+        let tree = self.dominator_tree();
+        let mut dom_visited = vec![false; nb];
+        let mut tin = vec![0u32; nb];
+        let mut tout = vec![0u32; nb];
+        let mut block_facts: Vec<Vec<(V, bool)>> = vec![Vec::new(); nb];
+        let mut dfs_stack: Vec<(usize, bool, Vec<(V, bool)>)> = Vec::with_capacity(nb * 2);
+        let mut timer = 0u32;
+        if nb > 0 {
+            dfs_stack.push((0, false, Vec::new()));
+        }
+        while let Some((b, exit, facts)) = dfs_stack.pop() {
+            if exit {
+                tout[b] = timer;
+                continue;
+            }
+            if dom_visited[b] {
+                continue;
+            }
+            dom_visited[b] = true;
+            timer += 1;
+            tin[b] = timer;
+            dfs_stack.push((b, true, Vec::new()));
+            let term = self.blocks[b].term;
+            for &child in &tree.children[b] {
+                let mut cf = facts.clone();
+                if let Some(Term::CondBr(cond, bt, bf)) = term
+                    && bt != bf
+                {
+                    if child == bt && tree.preds[bt].len() == 1 {
+                        cf.push((cond, true));
+                    } else if child == bf && tree.preds[bf].len() == 1 {
+                        cf.push((cond, false));
+                    }
+                }
+                dfs_stack.push((child, false, cf));
+            }
+            block_facts[b] = facts;
+        }
+        let strictly_dominates = |a: usize, b: usize| -> bool {
+            a < nb && b < nb && a != b && tin[a] > 0 && tin[b] > tin[a] && tout[b] <= tout[a]
+        };
+        let fact_proves = |b: usize, g: V, want_true: bool| -> bool {
+            if b >= nb || !dom_visited[b] {
+                return false;
+            }
+            block_facts[b].iter().any(|&(fc, is_true)| {
+                if want_true {
+                    is_true && self.cond_implies(fc, g, 6)
+                } else {
+                    !is_true && self.cond_implies(g, fc, 6)
+                }
+            })
+        };
+
         let is_total_alu_or_safe_tex = |inst_id: u32, uv: V| -> bool {
             match &self.insts[inst_id as usize].op {
                 Op::Bin(op, ..) | Op::BinStrict(op, ..) => {
@@ -3598,21 +3662,59 @@ impl Module {
             })
         };
 
-        let all_uses_absorbed = |start: u32, g: V, want_true: bool| -> bool {
+        let mut seen_stamp = vec![0u32; n];
+        let mut cur_stamp = 0u32;
+        let mut work = Vec::with_capacity(64);
+        let mut all_uses_absorbed = |start: u32, g: V, want_true: bool| -> bool {
             if term_used[start as usize] || users[start as usize].is_empty() {
                 return false;
             }
-            let mut work = Vec::with_capacity(16);
-            let mut visited = Vec::with_capacity(16);
+            let g_def_blk = match g {
+                V::Inst(gi) => inst_block[gi as usize],
+                _ => usize::MAX,
+            };
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                seen_stamp.fill(0);
+                cur_stamp = 1;
+            }
+            work.clear();
             work.push(start);
-            visited.push(start);
+            seen_stamp[start as usize] = cur_stamp;
+            let mut visited_cnt = 1usize;
             while let Some(u) = work.pop() {
                 if term_used[u as usize] {
                     return false;
                 }
                 let uv = V::Inst(u);
                 for &usr in &users[u as usize] {
-                    if let Op::Select(g2, st, sf) = self.insts[usr as usize].op {
+                    let usr_op = &self.insts[usr as usize].op;
+                    if let Op::Phi(inc) = usr_op {
+                        let phi_absorbed = !inc.is_empty()
+                            && inc.iter().all(|&(val, pb)| {
+                                val != uv || fact_proves(pb, g, want_true)
+                            });
+                        if phi_absorbed {
+                            continue;
+                        }
+                        if g_def_blk != usize::MAX
+                            && strictly_dominates(g_def_blk, inst_block[usr as usize])
+                        {
+                            if seen_stamp[usr as usize] != cur_stamp {
+                                if visited_cnt >= 4096 {
+                                    return false;
+                                }
+                                seen_stamp[usr as usize] = cur_stamp;
+                                visited_cnt += 1;
+                                work.push(usr);
+                            }
+                            continue;
+                        }
+                        return false;
+                    } else if fact_proves(inst_block[usr as usize], g, want_true) {
+                        continue;
+                    }
+                    if let Op::Select(g2, st, sf) = *usr_op {
                         let absorbed = if want_true {
                             st == uv && g2 != uv && sf != uv && self.cond_implies(g2, g, 6)
                         } else {
@@ -3622,17 +3724,33 @@ impl Module {
                             continue;
                         }
                     }
+                    if want_true
+                        && let Op::Bin(Bin::And, ba, bb) = *usr_op
+                        && self.int_bits(self.insts[usr as usize].ty) == Some(1)
+                    {
+                        let other = if ba == uv && bb != uv {
+                            Some(bb)
+                        } else if bb == uv && ba != uv {
+                            Some(ba)
+                        } else {
+                            None
+                        };
+                        if other.is_some_and(|o| self.cond_implies(o, g, 6)) {
+                            continue;
+                        }
+                    }
                     if ballot_masked_by_g(usr, g, want_true) {
                         continue;
                     }
                     if !is_total_alu_or_safe_tex(usr, uv) {
                         return false;
                     }
-                    if !visited.contains(&usr) {
-                        if visited.len() >= 128 {
+                    if seen_stamp[usr as usize] != cur_stamp {
+                        if visited_cnt >= 4096 {
                             return false;
                         }
-                        visited.push(usr);
+                        seen_stamp[usr as usize] = cur_stamp;
+                        visited_cnt += 1;
                         work.push(usr);
                     }
                 }
@@ -3641,6 +3759,7 @@ impl Module {
         };
 
         let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut partial: Vec<(u32, V, V)> = Vec::new();
         let mut any = false;
         for s in selects {
             let Op::Select(g, t, f) = self.insts[s as usize].op else {
@@ -3652,6 +3771,76 @@ impl Module {
             } else if all_uses_absorbed(s, g, false) {
                 repl[s as usize] = Some(f);
                 any = true;
+            } else {
+                // Partial per-use sinking: even if one external user keeps `s` alive,
+                // bypass `s` at direct absorbed uses (e.g. `bitcast` chains whose own
+                // uses are all absorbed under `g`, or dominated blocks/select arms).
+                let sv = V::Inst(s);
+                for &usr in &users[s as usize] {
+                    let ub = inst_block[usr as usize];
+                    match self.insts[usr as usize].op {
+                        Op::Phi(_) => {}
+                        Op::Select(g2, st, sf) => {
+                            if st == sv && g2 != sv && sf != sv && self.cond_implies(g2, g, 6) {
+                                partial.push((usr, sv, t));
+                            } else if sf == sv
+                                && g2 != sv
+                                && st != sv
+                                && self.cond_implies(g, g2, 6)
+                            {
+                                partial.push((usr, sv, f));
+                            } else if fact_proves(ub, g, true) || all_uses_absorbed(usr, g, true) {
+                                partial.push((usr, sv, t));
+                            } else if fact_proves(ub, g, false) || all_uses_absorbed(usr, g, false)
+                            {
+                                partial.push((usr, sv, f));
+                            }
+                        }
+                        _ => {
+                            if fact_proves(ub, g, true) {
+                                partial.push((usr, sv, t));
+                            } else if fact_proves(ub, g, false) {
+                                partial.push((usr, sv, f));
+                            } else if is_total_alu_or_safe_tex(usr, sv) {
+                                if all_uses_absorbed(usr, g, true) {
+                                    partial.push((usr, sv, t));
+                                } else if all_uses_absorbed(usr, g, false) {
+                                    partial.push((usr, sv, f));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !any && partial.is_empty() {
+            return false;
+        }
+        for (usr, sv, rep) in partial {
+            if repl[usr as usize].is_some() {
+                continue;
+            }
+            let r = resolve(&repl, rep);
+            match &mut self.insts[usr as usize].op {
+                Op::Select(_, st, sf) => {
+                    if *st == sv {
+                        *st = r;
+                        any = true;
+                    } else if *sf == sv {
+                        *sf = r;
+                        any = true;
+                    }
+                }
+                op => {
+                    map_operands(op, |v| {
+                        if v == sv {
+                            any = true;
+                            r
+                        } else {
+                            v
+                        }
+                    });
+                }
             }
         }
         if !any {
@@ -7083,5 +7272,68 @@ mod tests {
             })
             .count();
         assert_eq!(f_selects, 3, "g1 and g2 must be elided; g3 (bitcast), g4 (rcp), g5 (f16) must remain");
+    }
+
+    #[test]
+    fn sink_guarded_selects_dominator_phi_and_partial_use() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let entry = s.entry;
+        let then_b = s.m.new_block();
+        let else_b = s.m.new_block();
+        let merge_b = s.m.new_block();
+        let (i32t, void) = (s.t.i32, s.t.void);
+        let (k0, k4, k8, k1) = (s.m.i32(0), s.m.i32(4), s.m.i32(8), s.m.i32(1));
+        let mask1 = s.m.i8(1);
+        let iu = s.m.undef(i32t);
+        let uav = s.root_uav_handle(0);
+
+        let load_i = |s: &mut crate::emit::shader::Shader, blk: usize, off: V| -> V {
+            let l = s.op(blk, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[uav, off, iu, mask1, k4]);
+            s.m.extract(blk, l, 0)
+        };
+        let a = load_i(&mut s, entry, k0);
+        let b_val = load_i(&mut s, entry, k4);
+        let c_val = load_i(&mut s, entry, k8);
+        let g = s.m.cmp(entry, super::pred::NE, a, k0);
+        let cond = s.m.cmp(entry, super::pred::NE, b_val, k0);
+
+        // Guarded select whose value is used BOTH under `g` (in a guarded select after a
+        // diamond phi) AND outside `g` (forcing partial per-use sinking).
+        let x_plus = s.m.bin(entry, super::Bin::Add, b_val, k1);
+        let sel = s.m.select(entry, g, x_plus, c_val);
+        s.m.tag(sel, crate::emit::bitcode::Tag::Guard);
+        // Unguarded use keeps `sel` alive at offset 12.
+        let k12 = s.m.i32(12);
+        s.op(entry, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k12, iu, sel, iu, iu, iu, mask1, k4]);
+        s.m.terminate(entry, super::Term::CondBr(cond, then_b, else_b));
+
+        let t_val = s.m.bin(then_b, super::Bin::Add, sel, k1);
+        s.m.terminate(then_b, super::Term::Br(merge_b));
+        let e_val = s.m.bin(else_b, super::Bin::Xor, sel, k4);
+        s.m.terminate(else_b, super::Term::Br(merge_b));
+
+        // Merge phi fed by both arms (each reading `sel`), consumed by a select guarded by `g`
+        // (which strictly dominates `merge_b`): partial sinking must bypass `sel` -> `x_plus`
+        // inside `t_val` / `e_val` OR fold the merge use without breaking SSA dominance.
+        let phi = s.m.phi(merge_b, i32t);
+        s.m.set_phi(phi, vec![(t_val, then_b), (e_val, else_b)]);
+        let final_sel = s.m.select(merge_b, g, phi, k0);
+        s.m.tag(final_sel, crate::emit::bitcode::Tag::Guard);
+        let k16 = s.m.i32(16);
+        s.op(merge_b, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k16, iu, final_sel, iu, iu, iu, mask1, k4]);
+        s.m.terminate(merge_b, super::Term::Ret);
+
+        s.m.optimise(ALL);
+
+        // Verify `t_val` and `e_val` bypassed `sel` directly to `x_plus` while `sel` remained
+        // for the unguarded store at offset 12.
+        let still_uses_sel_in_branches = [then_b, else_b].iter().any(|&blk| {
+            s.m.blocks[blk].body.iter().any(|&id| match s.m.insts[id as usize].op {
+                super::Op::Bin(_, x, y) => x == sel || y == sel,
+                _ => false,
+            })
+        });
+        assert!(!still_uses_sel_in_branches, "partial sinking must bypass `sel` inside branches feeding a `g`-guarded merge phi");
     }
 }

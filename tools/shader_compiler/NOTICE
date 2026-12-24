@@ -29,6 +29,10 @@ Summary of Prominent Modifications (per GPL-3.0 §5(a))
   sinking / dead-half skip / uniform single-evaluation, and dynamic
   `setMeshOutputCounts` with redundant prologue `emitIndices` elimination
   across all 8,765 Mesh Shaders.
+- Deep Wave32 `lane_pairs` compiler optimizations (R2): `mask_bits` /
+  `waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, and
+  dominator-tree `phi` / partial-use guarded-select sinking
+  (`opt.rs::sink_guarded_selects`).
 - Removal of unused Vulkan SPIR-V backend (`src/spirv/`).
 
 Process-Isolation Boundary

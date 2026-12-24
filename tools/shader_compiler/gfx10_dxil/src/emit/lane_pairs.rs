@@ -60,6 +60,21 @@ pub(super) struct LanePairState {
     /// defining block where it is read, or `u32::MAX` if read in another block
     /// or by any phi. Used for O(1) batch escape queries in half-region batching.
     pub(super) val_max_use_in_def_blk: Vec<u32>,
+    /// Exact per-lane boolean `(bit_lo, bit_hi)` for any `(lo_val, hi_val)` 64-bit
+    /// lane mask pair (`v_cmp*`, `v_cmpx*`, carry-out `v_add_co`/`v_sub_co`, 64-bit
+    /// bitwise SOPs, `s_*_saveexec`/`wrexec`, 64-bit mask phis, and initial `EXEC`/`VCC`).
+    /// Keyed by `(lo_val, hi_val)` so a partial 32-bit write to either half automatically
+    /// misses and falls back to exact word-bit extraction.
+    pub(super) mask_bits: HashMap<(Value, Value), (V, V)>,
+    /// Deferred `i1` phi pairs `(phi_lo, phi_hi, block_idx, phi_lo_idx, phi_hi_idx)` for 64-bit mask phis.
+    pub(super) mask_bit_phis: Vec<(V, V, usize, usize, usize)>,
+    /// Cached `waveAnyTrue(b_lo | b_hi)` for a 64-bit mask `(lo_val, hi_val)` already
+    /// computed as SCC by `s_*_saveexec` or `s_and/or/xor_b64` in a dominating block.
+    pub(super) mask_any_true: HashMap<(Value, Value), V>,
+    /// Set of console IR phi `Value`s that transitively feed at least one real
+    /// non-phi instruction or terminator (used so dead merge phis of wave-section
+    /// scratch registers do not block native SM 6.6 wave-section lowering).
+    pub(super) live_phis: HashSet<Value>,
 }
 
 /// Computes the set of VGPR SSA values provably uniform across all 64 lanes of a
@@ -329,6 +344,16 @@ impl<'a> Lower<'a> {
             let lp = self.lane_pair.as_ref().expect("lane_pair");
             (lp.cur_half, lp.lane_mask)
         };
+        if let (Some(lo_v), Some(hi_v)) = (inst.read(Reg::S(code)), inst.read(Reg::S(code + 1)))
+            && let Some(&(b_lo, b_hi)) = self
+                .lane_pair
+                .as_ref()
+                .expect("lane_pair")
+                .mask_bits
+                .get(&(lo_v, hi_v))
+        {
+            return Ok(if cur_half == 0 { b_lo } else { b_hi });
+        }
         let v = inst
             .read(Reg::S(code + cur_half))
             .ok_or("a lane-pair mask operand")?;
@@ -342,6 +367,16 @@ impl<'a> Lower<'a> {
             let lp = self.lane_pair.as_ref().expect("lane_pair");
             (lp.cur_half, lp.lane_mask)
         };
+        if let Some(hi_v) = self.pair_high(lo_val)
+            && let Some(&(b_lo, b_hi)) = self
+                .lane_pair
+                .as_ref()
+                .expect("lane_pair")
+                .mask_bits
+                .get(&(lo_val, hi_v))
+        {
+            return Ok(if cur_half == 0 { b_lo } else { b_hi });
+        }
         let target_val = if cur_half == 0 {
             lo_val
         } else {
@@ -351,9 +386,67 @@ impl<'a> Lower<'a> {
         Ok(self.lp_word_bit(word, lane_mask))
     }
 
-    /// Tests `(word & lane_mask) != 0` in `self.cur`, folding `-1` -> `true`, `0` -> `false`,
+    fn lp_bool_and(&mut self, at: usize, a: V, b: V) -> V {
+        if a == b {
+            return a;
+        }
+        match (self.s.m.int_value(a), self.s.m.int_value(b)) {
+            (Some(0), _) | (_, Some(0)) => self.s.m.bool(false),
+            (Some(_), _) => b,
+            (_, Some(_)) => a,
+            _ => self.s.m.bin(at, Bin::And, a, b),
+        }
+    }
+
+    fn lp_bool_or(&mut self, at: usize, a: V, b: V) -> V {
+        if a == b {
+            return a;
+        }
+        match (self.s.m.int_value(a), self.s.m.int_value(b)) {
+            (Some(x), _) if x != 0 => self.s.m.bool(true),
+            (_, Some(x)) if x != 0 => self.s.m.bool(true),
+            (Some(0), _) => b,
+            (_, Some(0)) => a,
+            _ => self.s.m.bin(at, Bin::Or, a, b),
+        }
+    }
+
+    fn lp_bool_xor(&mut self, at: usize, a: V, b: V) -> V {
+        if a == b {
+            return self.s.m.bool(false);
+        }
+        match (self.s.m.int_value(a), self.s.m.int_value(b)) {
+            (Some(0), _) => b,
+            (_, Some(0)) => a,
+            (Some(x), Some(y)) => self.s.m.bool((x != 0) ^ (y != 0)),
+            _ => self.s.m.bin(at, Bin::Xor, a, b),
+        }
+    }
+
+    fn lp_bool_not(&mut self, at: usize, a: V) -> V {
+        if let Some(k) = self.s.m.int_value(a) {
+            return self.s.m.bool(k == 0);
+        }
+        let t = self.s.m.bool(true);
+        self.s.m.bin(at, Bin::Xor, a, t)
+    }
+
+    /// Evaluates `(ballot(b_lo) | ballot(b_hi)) != 0` in 1 hardware `WaveActiveAnyTrue(b_lo | b_hi)`.
+    /// Exact in lane-pair mode because all 32 host lanes are always converged at every console op.
+    fn lp_any_true_bits(&mut self, b_lo: V, b_hi: V) -> V {
+        let c = self.cur;
+        let any = self.lp_bool_or(c, b_lo, b_hi);
+        if let Some(k) = self.s.m.int_value(any) {
+            return self.s.m.bool(k != 0);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let i1t = self.s.t.i1;
+        self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[any])
+    }
+
+    /// Tests `(word & lane_mask) != 0` in block `at`, folding `-1` -> `true`, `0` -> `false`,
     /// and `select(cond, -1, 0)` -> `cond` (preserving group uniformity for scalar masks).
-    fn lp_word_bit(&mut self, word: V, lane_mask: V) -> V {
+    fn lp_word_bit_in(&mut self, at: usize, word: V, lane_mask: V) -> V {
         if let Some(k) = self.s.m.int_value(word) {
             if k == -1 {
                 return self.s.m.bool(true);
@@ -372,13 +465,112 @@ impl<'a> Lower<'a> {
             }
             if ka == Some(0) && kb == Some(-1) {
                 let t = self.s.m.bool(true);
-                return self.s.m.bin(self.cur, Bin::Xor, cond, t);
+                return self.s.m.bin(at, Bin::Xor, cond, t);
             }
         }
-        let c = self.cur;
-        let masked = self.s.m.bin(c, Bin::And, word, lane_mask);
+        let masked = self.s.m.bin(at, Bin::And, word, lane_mask);
         let zero = self.s.m.i32(0);
-        self.s.m.cmp(c, pred::NE, masked, zero)
+        self.s.m.cmp(at, pred::NE, masked, zero)
+    }
+
+    fn lp_word_bit(&mut self, word: V, lane_mask: V) -> V {
+        self.lp_word_bit_in(self.cur, word, lane_mask)
+    }
+
+    /// Returns `(bit_lo, bit_hi)` for a 64-bit mask identified by `(lo_val, hi_val)`.
+    fn lp_pair_mask_bits(&mut self, lo_v: Option<Value>, hi_v: Option<Value>) -> Result<(V, V), Why> {
+        if let (Some(lv), Some(hv)) = (lo_v, hi_v)
+            && let Some(&bits) = self
+                .lane_pair
+                .as_ref()
+                .expect("lane_pair")
+                .mask_bits
+                .get(&(lv, hv))
+        {
+            return Ok(bits);
+        }
+        let lane_mask = self.lane_pair.as_ref().expect("lane_pair").lane_mask;
+        let b_lo = match lo_v {
+            Some(v) => {
+                let w = self.i32_of(v)?;
+                self.lp_word_bit(w, lane_mask)
+            }
+            None => self.s.m.bool(true),
+        };
+        let b_hi = match hi_v {
+            Some(v) => {
+                let w = self.i32_of(v)?;
+                self.lp_word_bit(w, lane_mask)
+            }
+            None => self.s.m.bool(true),
+        };
+        Ok((b_lo, b_hi))
+    }
+
+    /// Returns `(bit_lo, bit_hi)` for 64-bit SOP source operand `k`, plus whether it was
+    /// already tracked as a lane mask in `mask_bits`.
+    fn lp_sop_mask_bits(&mut self, inst: &Inst, k: usize) -> Result<((V, V), bool), Why> {
+        let Fields::Sop { src, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let lane_mask = self.lane_pair.as_ref().expect("lane_pair").lane_mask;
+        match src.get(k) {
+            Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                if let (Some(lv), Some(hv)) = (inst.read(Reg::S(code)), inst.read(Reg::S(code + 1)))
+                    && let Some(&bits) = self
+                        .lane_pair
+                        .as_ref()
+                        .expect("lane_pair")
+                        .mask_bits
+                        .get(&(lv, hv))
+                {
+                    return Ok((bits, true));
+                }
+                let w0 = self.lp_sop_half(inst, k, 0)?;
+                let w1 = self.lp_sop_half(inst, k, 1)?;
+                Ok(((self.lp_word_bit(w0, lane_mask), self.lp_word_bit(w1, lane_mask)), false))
+            }
+            Some(Operand::Const(c)) => {
+                let x = crate::resource::inline(*c).ok_or("a special operand")?;
+                let w0 = self.s.m.i32(x);
+                let b0 = self.lp_word_bit(w0, lane_mask);
+                let b1 = self.s.m.bool((x as i32) < 0);
+                Ok(((b0, b1), false))
+            }
+            _ => {
+                let w0 = self.lp_sop_half(inst, k, 0)?;
+                let w1 = self.lp_sop_half(inst, k, 1)?;
+                Ok(((self.lp_word_bit(w0, lane_mask), self.lp_word_bit(w1, lane_mask)), false))
+            }
+        }
+    }
+
+    /// Computes `(guard_lo, guard_hi)` for an instruction's explicit `EXEC` pair,
+    /// using `mask_bits` directly whenever available.
+    fn lp_exec_guards_pair(
+        &mut self,
+        exec_lo_v: Option<Value>,
+        exec_hi_v: Option<Value>,
+    ) -> Result<(HalfGuard, HalfGuard), Why> {
+        if let (Some(lv), Some(hv)) = (exec_lo_v, exec_hi_v)
+            && let Some(&(b_lo, b_hi)) = self
+                .lane_pair
+                .as_ref()
+                .expect("lane_pair")
+                .mask_bits
+                .get(&(lv, hv))
+        {
+            let to_guard = |m: &super::super::bitcode::Module, b: V| match m.int_value(b) {
+                Some(0) => HalfGuard::Dead,
+                Some(_) => HalfGuard::Full,
+                None => HalfGuard::Cond(b),
+            };
+            return Ok((to_guard(&self.s.m, b_lo), to_guard(&self.s.m, b_hi)));
+        }
+        Ok((
+            self.lp_half_guard_of(exec_lo_v)?,
+            self.lp_half_guard_of(exec_hi_v)?,
+        ))
     }
 
     /// Computes the per-half execution guard status (`Full`, `Cond(g)`, or `Dead`)
@@ -406,7 +598,11 @@ impl<'a> Lower<'a> {
     /// Computes the per-lane `Option<V>` guard for `inst` in half `half` (`0` or `1`)
     /// from `inst`'s explicit `EXEC` read. Returns `None` when `EXEC` half is statically `-1`.
     fn lp_exec_guard(&mut self, inst: &Inst, half: u8) -> Result<Option<V>, Why> {
-        match self.lp_half_guard_of(inst.read(Reg::S(EXEC + half)))? {
+        let (gl, gh) = self.lp_exec_guards_pair(
+            inst.read(Reg::S(EXEC)),
+            inst.read(Reg::S(EXEC + 1)),
+        )?;
+        match if half == 0 { gl } else { gh } {
             HalfGuard::Full => Ok(None),
             HalfGuard::Cond(g) => Ok(Some(g)),
             HalfGuard::Dead => Ok(Some(self.s.m.bool(false))),
@@ -465,6 +661,25 @@ impl<'a> Lower<'a> {
             (None, None) if self.params.contains_key(&v) => true,
             _ => false,
         }
+    }
+
+    /// Registers `inst` reads as actual operands (excluding implicit old-VGPR reads
+    /// inserted solely so guarded overwrites preserve inactive lanes), while still
+    /// treating partial-update destination reads (`v_writelane_b32`, SDWA
+    /// `dst_unused == 2`, and DPP) as real reads.
+    fn lp_real_operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
+        let mut regs = crate::ir::operand_reads(p, inst);
+        let needs_old_dst = inst.name() == "v_writelane_b32"
+            || Self::sdwa_dst(inst).is_some_and(|(_, u)| u == 2)
+            || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some());
+        if needs_old_dst {
+            for &(reg, _) in &inst.writes {
+                if matches!(reg, Reg::V(_)) && !regs.contains(&reg) {
+                    regs.push(reg);
+                }
+            }
+        }
+        regs
     }
 
     /// True if `inst` depends on `cur_half` via 64-bit mask bit extraction or lane index,
@@ -638,6 +853,500 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Lowers a console whole-wave reduction/prefix section (`s_or_saveexec -1` .. restore)
+    /// directly to native SM 6.6 `waveActiveOp`/`waveActiveBit`/`wavePrefixOp` intrinsics
+    /// across both 32-lane halves (replacing dozens of `ds_swizzle` / `waveReadLaneAt` /
+    /// `v_permlanex16` emulation steps with 1–2 hardware wave intrinsics).
+    fn lp_try_wave_section(&mut self, b: usize, start: usize) -> Result<Option<usize>, Stop> {
+        use super::super::wave::{Op, Shape};
+        use std::collections::BTreeSet;
+
+        let Some(sec) = self.sections.get(&b).and_then(|m| m.get(&start)) else {
+            return Ok(None);
+        };
+        let end = sec.end;
+        let insts = &self.x.p.blocks[b].insts;
+        if start + 1 >= end || end >= insts.len() {
+            return Ok(None);
+        }
+
+        // Verify the section body has zero memory/barrier side effects and map internal writes.
+        let mut written_inside: HashMap<Value, usize> = HashMap::new();
+        for (j, inst) in insts.iter().enumerate().take(end).skip(start + 1) {
+            let name = inst.name();
+            let pure_step = match &inst.fields {
+                Fields::Valu(_) | Fields::Sop { .. } => true,
+                Fields::Sopp { .. } => name != "s_barrier",
+                Fields::Ds { .. } => name.starts_with("ds_swizzle") || name.contains("permute"),
+                _ => false,
+            };
+            if !pure_step {
+                return Ok(None);
+            }
+            for &(_, w) in &inst.writes {
+                written_inside.insert(w, j);
+            }
+        }
+
+        // Identify the saved-EXEC `(lo, hi)` pair produced at `start`.
+        let saved_pair = match &insts[start].fields {
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, .. }),
+                ..
+            } if *code != NULL => (
+                insts[start].write(Reg::S(*code)),
+                insts[start].write(Reg::S(*code + 1)),
+            ),
+            _ => (None, None),
+        };
+
+        // Collect every write in `start + 1..end` that is genuinely read as a real
+        // operand outside the section (either directly or transitively through a
+        // live phi). Implicit old-VGPR reads of later guarded overwrites to the
+        // same register (e.g. LLVM reusing `v_permlanex16_b32`'s dead scratch VGPR
+        // in a subsequent guarded write) do NOT observe the scratch value on any
+        // active lane and therefore do NOT block native SM 6.6 wave lowering.
+        let mut live_outside: HashSet<Value> = HashSet::new();
+        let mut any_outside: HashSet<Value> = HashSet::new();
+        for (bi, blk) in self.x.p.blocks.iter().enumerate() {
+            for phi in &blk.phis {
+                let phi_live = self.lane_pair.as_ref().unwrap().live_phis.contains(&phi.value);
+                for &a in &phi.args {
+                    if written_inside.contains_key(&a) {
+                        any_outside.insert(a);
+                        if phi_live {
+                            live_outside.insert(a);
+                        }
+                    }
+                }
+            }
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                if bi == b && ii > start && ii < end {
+                    continue;
+                }
+                let mut has_written = false;
+                for &(_, r) in &inst.reads {
+                    if written_inside.contains_key(&r) {
+                        any_outside.insert(r);
+                        has_written = true;
+                    }
+                }
+                if !has_written {
+                    continue;
+                }
+                let real_regs = Self::lp_real_operand_reads(self.x.p, inst);
+                for &(reg, r) in &inst.reads {
+                    if written_inside.contains_key(&r) && real_regs.contains(&reg) {
+                        live_outside.insert(r);
+                    }
+                }
+            }
+        }
+
+        let mut escaping: Vec<(Reg, Value, Shape)> = Vec::new();
+        let mut dead_inside: Vec<Value> = Vec::new();
+        let mut mask_setup_insts: BTreeSet<usize> = BTreeSet::new();
+        let mut mask_highs: HashMap<Value, Value> = HashMap::new();
+        if let (Some(sl), Some(sh)) = saved_pair {
+            mask_highs.insert(sl, sh);
+        }
+
+        let is_ready_i32 = |l: &Self, v: Value| -> bool {
+            let lp = l.lane_pair.as_ref().unwrap();
+            let lo_ok = matches!(l.vals.get(&v), Some(Val::I32(_))) || l.params.contains_key(&v);
+            let hi_ok = matches!(lp.vals_hi.get(&v), Some(Val::I32(_))) || l.params.contains_key(&v);
+            lo_ok && hi_ok
+        };
+
+        let check_mask = |l: &Self,
+                          mask: Value,
+                          written_inside: &HashMap<Value, usize>,
+                          mask_setup: &mut BTreeSet<usize>,
+                          mask_highs: &mut HashMap<Value, Value>|
+         -> bool {
+            if Some(mask) == saved_pair.0 {
+                return saved_pair.1.is_some();
+            }
+            if let Some(&mi) = written_inside.get(&mask) {
+                let minst = &insts[mi];
+                if !minst.name().starts_with("s_and_b64") {
+                    return false;
+                }
+                if minst.reads.iter().any(|&(_, rv)| written_inside.contains_key(&rv)) {
+                    return false;
+                }
+                let hi_w = match &minst.fields {
+                    Fields::Sop {
+                        dst: Some(Operand::Scalar { code, .. }),
+                        ..
+                    } if *code != NULL => minst.write(Reg::S(*code + 1)),
+                    _ => None,
+                };
+                let Some(hv) = hi_w else {
+                    return false;
+                };
+                mask_highs.insert(mask, hv);
+                mask_setup.insert(mi);
+                return true;
+            }
+            let Some(hv) = l.pair_high(mask) else {
+                return false;
+            };
+            if !is_ready_i32(l, mask) || !is_ready_i32(l, hv) {
+                return false;
+            }
+            mask_highs.insert(mask, hv);
+            true
+        };
+
+        for inst in &insts[start + 1..end] {
+            for &(reg, w) in &inst.writes {
+                if !live_outside.contains(&w) {
+                    if any_outside.contains(&w) {
+                        dead_inside.push(w);
+                    }
+                    continue;
+                }
+                let disallowed_reg = match reg {
+                    Reg::V(_) => false,
+                    Reg::S(c) => {
+                        c == EXEC
+                            || c == EXEC + 1
+                            || c == VCC
+                            || c == VCC + 1
+                            || self.x.st.masks.contains_key(&w)
+                            || self.x.st.highs.contains_key(&w)
+                    }
+                    Reg::Scc => true,
+                };
+                if disallowed_reg
+                    || self
+                        .lane_pair
+                        .as_ref()
+                        .unwrap()
+                        .waterfall_tainted
+                        .contains(&w)
+                {
+                    return Ok(None);
+                }
+                let Some(&sh) = sec.shapes.get(&w) else {
+                    return Ok(None);
+                };
+                let ok = match sh {
+                    Shape::K(_) => true,
+                    Shape::Value(v) => {
+                        !written_inside.contains_key(&v)
+                            && is_ready_i32(self, v)
+                            && (!matches!(reg, Reg::S(_)) || self.lp_val_same_both(v))
+                    }
+                    Shape::Masked(src, mask, _) => {
+                        matches!(reg, Reg::V(_))
+                            && !written_inside.contains_key(&src)
+                            && is_ready_i32(self, src)
+                            && check_mask(
+                                self,
+                                mask,
+                                &written_inside,
+                                &mut mask_setup_insts,
+                                &mut mask_highs,
+                            )
+                    }
+                    Shape::Active(op, src, mask, _) => {
+                        op != Op::AddH
+                            && !written_inside.contains_key(&src)
+                            && is_ready_i32(self, src)
+                            && check_mask(
+                                self,
+                                mask,
+                                &written_inside,
+                                &mut mask_setup_insts,
+                                &mut mask_highs,
+                            )
+                    }
+                    Shape::Prefix(Op::AddU | Op::AddF, src, mask, ident, _) => {
+                        matches!(reg, Reg::V(_))
+                            && ident == 0
+                            && !written_inside.contains_key(&src)
+                            && is_ready_i32(self, src)
+                            && check_mask(
+                                self,
+                                mask,
+                                &written_inside,
+                                &mut mask_setup_insts,
+                                &mut mask_highs,
+                            )
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Ok(None);
+                }
+                escaping.push((reg, w, sh));
+            }
+        }
+
+        // All escaping writes are verified exact: lower `start`, any derived masks,
+        // each unique `Shape` via native SM 6.6 wave ops, and `end` (restore EXEC).
+        let offset = insts[start].machine.offset;
+        self.lp_inst(b, start)?;
+        for mi in mask_setup_insts {
+            self.lp_inst(b, mi)?;
+        }
+
+        let mut shape_cache: HashMap<Shape, (V, V)> = HashMap::new();
+        for (_reg, w, sh) in escaping {
+            let (r_lo, r_hi) = if let Some(&cached) = shape_cache.get(&sh) {
+                cached
+            } else {
+                let pair = self
+                    .lp_lower_wave_shape(sh, &mask_highs)
+                    .map_err(|why| unsupported(offset, why))?;
+                shape_cache.insert(sh, pair);
+                pair
+            };
+            self.vals.insert(w, Val::I32(r_lo));
+            self.floats.remove(&w);
+            let lp = self.lane_pair.as_mut().unwrap();
+            lp.vals_hi.insert(w, Val::I32(r_hi));
+            lp.floats_hi.remove(&w);
+        }
+        let zero = self.s.m.i32(0);
+        for w in dead_inside {
+            self.lp_set_both(Some(w), Val::I32(zero));
+        }
+
+        self.lp_inst(b, end)?;
+        Ok(Some(end + 1))
+    }
+
+    /// Evaluates one whole-wave `Shape` across both 32-lane halves of a console Wave64.
+    fn lp_lower_wave_shape(
+        &mut self,
+        sh: super::super::wave::Shape,
+        mask_highs: &HashMap<Value, Value>,
+    ) -> Result<(V, V), Why> {
+        use super::super::wave::{Op, Shape};
+        let c = self.cur;
+        let select_ident = |l: &mut Self, on: V, x: V, ident: u32| -> V {
+            match l.s.m.int_value(on) {
+                Some(0) => l.s.m.i32(ident),
+                Some(_) => x,
+                None => {
+                    let id = l.s.m.i32(ident);
+                    l.s.m.select(c, on, x, id)
+                }
+            }
+        };
+        let read_pair = |l: &mut Self, src: Value| -> Result<(V, V), Why> {
+            let lo = l.i32_of(src)?;
+            l.lp_swap_half();
+            let hi = l.i32_of(src);
+            l.lp_swap_half();
+            Ok((lo, hi?))
+        };
+
+        match sh {
+            Shape::K(k) => {
+                let v = self.s.m.i32(k);
+                Ok((v, v))
+            }
+            Shape::Value(v) => read_pair(self, v),
+            Shape::Masked(src, mask, ident) => {
+                let (on_lo, on_hi) =
+                    self.lp_pair_mask_bits(Some(mask), mask_highs.get(&mask).copied())?;
+                let (src_lo, src_hi) = read_pair(self, src)?;
+                let x_lo = select_ident(self, on_lo, src_lo, ident);
+                let x_hi = select_ident(self, on_hi, src_hi, ident);
+                Ok((x_lo, x_hi))
+            }
+            Shape::Active(op, src, mask, ident) => {
+                let (on_lo, on_hi) =
+                    self.lp_pair_mask_bits(Some(mask), mask_highs.get(&mask).copied())?;
+                let (src_lo, src_hi) = read_pair(self, src)?;
+                let x_lo = select_ident(self, on_lo, src_lo, ident);
+                let x_hi = select_ident(self, on_hi, src_hi, ident);
+                self.s.flags |= flags::WAVE_OPS;
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let total = match op {
+                    Op::And | Op::Or | Op::Xor => {
+                        let (bin, k) = match op {
+                            Op::And => (Bin::And, 0u8),
+                            Op::Or => (Bin::Or, 1u8),
+                            _ => (Bin::Xor, 2u8),
+                        };
+                        let comb = self.s.m.bin(c, bin, x_lo, x_hi);
+                        let kk = self.s.m.i8(k);
+                        self.s
+                            .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[comb, kk])
+                    }
+                    Op::AddU => {
+                        let comb = self.s.m.bin(c, Bin::Add, x_lo, x_hi);
+                        let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                        self.s.op(
+                            c,
+                            "waveActiveOp.i32",
+                            Attr::NoUnwind,
+                            i32t,
+                            119,
+                            &[comb, k0, k1],
+                        )
+                    }
+                    Op::MinU | Op::MaxU | Op::MinI | Op::MaxI => {
+                        // IMax 37, IMin 38, UMax 39, UMin 40
+                        let (bin_code, wave_code, unsigned) = match op {
+                            Op::MinU => (40u32, 2u8, 1u8),
+                            Op::MaxU => (39, 3, 1),
+                            Op::MinI => (38, 2, 0),
+                            _ => (37, 3, 0),
+                        };
+                        let comb = self.s.op(
+                            c,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            i32t,
+                            bin_code,
+                            &[x_lo, x_hi],
+                        );
+                        let (kw, ku) = (self.s.m.i8(wave_code), self.s.m.i8(unsigned));
+                        self.s.op(
+                            c,
+                            "waveActiveOp.i32",
+                            Attr::NoUnwind,
+                            i32t,
+                            119,
+                            &[comb, kw, ku],
+                        )
+                    }
+                    Op::MinF | Op::MaxF => {
+                        let (bin_code, wave_code) = match op {
+                            Op::MinF => (36u32, 2u8),
+                            _ => (35, 3),
+                        };
+                        let f_lo = self.as_float(x_lo);
+                        let f_hi = self.as_float(x_hi);
+                        let comb = self.s.op(
+                            c,
+                            "binary.f32",
+                            Attr::ReadNone,
+                            f32t,
+                            bin_code,
+                            &[f_lo, f_hi],
+                        );
+                        let (kw, ku) = (self.s.m.i8(wave_code), self.s.m.i8(0));
+                        let r = self.s.op(
+                            c,
+                            "waveActiveOp.f32",
+                            Attr::NoUnwind,
+                            f32t,
+                            119,
+                            &[comb, kw, ku],
+                        );
+                        self.as_int(r)
+                    }
+                    Op::AddF => {
+                        let f_lo = self.as_float(x_lo);
+                        let f_hi = self.as_float(x_hi);
+                        let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(0));
+                        let r_lo = self.s.op(
+                            c,
+                            "waveActiveOp.f32",
+                            Attr::NoUnwind,
+                            f32t,
+                            119,
+                            &[f_lo, k0, ku],
+                        );
+                        let r_hi = self.s.op(
+                            c,
+                            "waveActiveOp.f32",
+                            Attr::NoUnwind,
+                            f32t,
+                            119,
+                            &[f_hi, k0, ku],
+                        );
+                        let sum = self.s.m.bin(c, Bin::Add, r_lo, r_hi);
+                        self.as_int(sum)
+                    }
+                    Op::AddH => return Err("wave f16 reduction in lane_pairs"),
+                };
+                Ok((total, total))
+            }
+            Shape::Prefix(op, src, mask, ident, inclusive) => {
+                let (on_lo, on_hi) =
+                    self.lp_pair_mask_bits(Some(mask), mask_highs.get(&mask).copied())?;
+                let (src_lo, src_hi) = read_pair(self, src)?;
+                let x_lo = select_ident(self, on_lo, src_lo, ident);
+                let x_hi = select_ident(self, on_hi, src_hi, ident);
+                self.s.flags |= flags::WAVE_OPS;
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let (k0, k1, k31) = (self.s.m.i8(0), self.s.m.i8(1), self.s.m.i32(31));
+                match op {
+                    Op::AddU => {
+                        let p_lo = self.s.op(
+                            c,
+                            "wavePrefixOp.i32",
+                            Attr::NoUnwind,
+                            i32t,
+                            121,
+                            &[x_lo, k0, k1],
+                        );
+                        let p_lo_inc = self.s.m.bin(c, Bin::Add, p_lo, x_lo);
+                        let sum_lo = self.read_lane(p_lo_inc, k31);
+                        let p_hi = self.s.op(
+                            c,
+                            "wavePrefixOp.i32",
+                            Attr::NoUnwind,
+                            i32t,
+                            121,
+                            &[x_hi, k0, k1],
+                        );
+                        let r_lo = if inclusive { p_lo_inc } else { p_lo };
+                        let r_hi_base = if inclusive {
+                            self.s.m.bin(c, Bin::Add, p_hi, x_hi)
+                        } else {
+                            p_hi
+                        };
+                        let r_hi = self.s.m.bin(c, Bin::Add, r_hi_base, sum_lo);
+                        Ok((r_lo, r_hi))
+                    }
+                    Op::AddF => {
+                        let f_lo = self.as_float(x_lo);
+                        let f_hi = self.as_float(x_hi);
+                        let p_lo = self.s.op(
+                            c,
+                            "wavePrefixOp.f32",
+                            Attr::NoUnwind,
+                            f32t,
+                            121,
+                            &[f_lo, k0, k1],
+                        );
+                        let p_lo_inc = self.s.m.bin(c, Bin::Add, p_lo, f_lo);
+                        let p_lo_inc_bits = self.as_int(p_lo_inc);
+                        let sum_lo_bits = self.read_lane(p_lo_inc_bits, k31);
+                        let sum_lo = self.as_float(sum_lo_bits);
+                        let p_hi = self.s.op(
+                            c,
+                            "wavePrefixOp.f32",
+                            Attr::NoUnwind,
+                            f32t,
+                            121,
+                            &[f_hi, k0, k1],
+                        );
+                        let r_lo = if inclusive { p_lo_inc } else { p_lo };
+                        let r_hi_base = if inclusive {
+                            self.s.m.bin(c, Bin::Add, p_hi, f_hi)
+                        } else {
+                            p_hi
+                        };
+                        let r_hi = self.s.m.bin(c, Bin::Add, r_hi_base, sum_lo);
+                        Ok((self.as_int(r_lo), self.as_int(r_hi)))
+                    }
+                    _ => Err("unsupported wave prefix op in lane_pairs"),
+                }
+            }
+            Shape::ActiveF64(..) => Err("wave f64 reduction in lane_pairs"),
+        }
+    }
+
     /// Attempts to batch a maximal contiguous run of pure-local VGPR instructions
     /// sharing the same `EXEC` pair at `b.insts[start..]`, running all of half 0
     /// under a single guard (or unguarded) followed by all of half 1. Returns
@@ -666,11 +1375,8 @@ impl<'a> Lower<'a> {
         }
         let len = end - start;
         let offset = first.machine.offset;
-        let guard_lo = self
-            .lp_half_guard_of(exec_lo_v)
-            .map_err(|w| unsupported(offset, w))?;
-        let guard_hi = self
-            .lp_half_guard_of(exec_hi_v)
+        let (guard_lo, guard_hi) = self
+            .lp_exec_guards_pair(exec_lo_v, exec_hi_v)
             .map_err(|w| unsupported(offset, w))?;
 
         // Only batch when a half is statically `Dead` (100% dead-half elision) or
@@ -745,13 +1451,10 @@ impl<'a> Lower<'a> {
         Ok(Some(end))
     }
 
-    /// Reads 32-bit `WaveActiveBallot(bit).x & exec_word` in `self.cur`.
-    fn lp_ballot_masked(&mut self, bit: V, exec_word: V) -> V {
-        if self.s.m.int_value(exec_word) == Some(0) {
-            return self.s.m.i32(0);
-        }
+    /// Reads 32-bit `WaveActiveBallot(bit).x` in `self.cur` (with constant fold).
+    fn lp_ballot_bit(&mut self, bit: V) -> V {
         if let Some(k) = self.s.m.int_value(bit) {
-            return if k != 0 { exec_word } else { self.s.m.i32(0) };
+            return self.s.m.i32(if k != 0 { u32::MAX } else { 0 });
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -760,12 +1463,7 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
-        let raw = self.s.m.extract(c, r, 0);
-        if self.s.m.int_value(exec_word) == Some(-1) {
-            raw
-        } else {
-            self.s.m.bin(c, Bin::And, raw, exec_word)
-        }
+        self.s.m.extract(c, r, 0)
     }
 
     /// Sets `v` in both half 0 (`self.vals`) and half 1 (`lp.vals_hi`).
@@ -939,6 +1637,7 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         let waterfall_tainted = compute_waterfall_tainted(p, self.x.res);
         self.lp_init_inputs(console_threads, console_group, num_console_waves, waterfall_tainted)?;
+        self.find_sections();
 
         let num_walks = self.rq_plan.as_ref().map_or(0, |pl| pl.walks.len());
         let comm_slots = self.rq_plan.as_ref().map_or(5, |pl| pl.comm_slots());
@@ -1043,11 +1742,32 @@ impl<'a> Lower<'a> {
                     let v = self.s.m.phi(self.cur, self.s.t.i32);
                     self.data_phis.push((v, b, i));
                     self.lp_set_both(Some(phi.value), Val::I32(v));
+                    let is_mask_phi = phi.reg == Reg::S(EXEC)
+                        || phi.reg == Reg::S(VCC)
+                        || self.x.st.masks.contains_key(&phi.value);
+                    if is_mask_phi
+                        && let Reg::S(code) = phi.reg
+                        && let Some((i_hi, phi_hi)) = p.blocks[b]
+                            .phis
+                            .iter()
+                            .enumerate()
+                            .find(|(_, ph)| ph.reg == Reg::S(code + 1))
+                    {
+                        let p_lo = self.s.m.phi(self.cur, self.s.t.i1);
+                        let p_hi = self.s.m.phi(self.cur, self.s.t.i1);
+                        let lp = self.lane_pair.as_mut().unwrap();
+                        lp.mask_bits.insert((phi.value, phi_hi.value), (p_lo, p_hi));
+                        lp.mask_bit_phis.push((p_lo, p_hi, b, i, i_hi));
+                    }
                 }
             }
 
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if let Some(next_i) = self.lp_try_wave_section(b, i)? {
+                    i = next_i;
+                    continue;
+                }
                 if let Some(next_i) = self.lp_try_batch_run(b, i)? {
                     i = next_i;
                     continue;
@@ -1121,8 +1841,12 @@ impl<'a> Lower<'a> {
         let k32 = self.s.m.i32(32);
         let flat_hi = self.s.m.bin(e, Bin::Or, flat_lo, k32);
 
-        let (init_exec_lo, init_exec_hi) = if console_group % 64 == 0 {
-            (self.s.m.i32(u32::MAX), self.s.m.i32(u32::MAX))
+        let (init_exec_lo, init_exec_hi, init_exec_bits) = if console_group % 64 == 0 {
+            (
+                self.s.m.i32(u32::MAX),
+                self.s.m.i32(u32::MAX),
+                (self.s.m.bool(true), self.s.m.bool(true)),
+            )
         } else {
             let k_grp = self.s.m.i32(console_group);
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -1136,7 +1860,7 @@ impl<'a> Lower<'a> {
                 .s
                 .op(e, "waveActiveBallot", Attr::NoUnwind, four, 116, &[act_hi]);
             let e_hi = self.s.m.extract(e, b_hi, 0);
-            (e_lo, e_hi)
+            (e_lo, e_hi, (act_lo, act_hi))
         };
 
         // Precompute O(1) per-Value escape table across console IR blocks.
@@ -1187,6 +1911,42 @@ impl<'a> Lower<'a> {
             }
         }
 
+        // Compute `live_phis`: phis that transitively feed at least one real
+        // (non-implicit-old-VGPR) operand read.
+        let mut phi_args_map: HashMap<Value, &[Value]> = HashMap::new();
+        for blk in &self.x.p.blocks {
+            for phi in &blk.phis {
+                phi_args_map.insert(phi.value, &phi.args);
+            }
+        }
+        let mut live_phis: HashSet<Value> = HashSet::new();
+        let mut phi_work: Vec<Value> = Vec::new();
+        for blk in &self.x.p.blocks {
+            for inst in &blk.insts {
+                if !inst.reads.iter().any(|&(_, rv)| phi_args_map.contains_key(&rv)) {
+                    continue;
+                }
+                let real_regs = Self::lp_real_operand_reads(self.x.p, inst);
+                for &(reg, rv) in &inst.reads {
+                    if real_regs.contains(&reg)
+                        && phi_args_map.contains_key(&rv)
+                        && live_phis.insert(rv)
+                    {
+                        phi_work.push(rv);
+                    }
+                }
+            }
+        }
+        while let Some(pv) = phi_work.pop() {
+            if let Some(args) = phi_args_map.get(&pv) {
+                for &a in *args {
+                    if phi_args_map.contains_key(&a) && live_phis.insert(a) {
+                        phi_work.push(a);
+                    }
+                }
+            }
+        }
+
         self.lane_pair = Some(LanePairState {
             vals_hi: HashMap::new(),
             floats_hi: HashMap::new(),
@@ -1202,6 +1962,10 @@ impl<'a> Lower<'a> {
             lane_below_mask,
             waterfall_tainted,
             val_max_use_in_def_blk,
+            mask_bits: HashMap::new(),
+            mask_bit_phis: Vec::new(),
+            mask_any_true: HashMap::new(),
+            live_phis,
         });
 
         let [cx, cy, cz] = console_threads;
@@ -1241,18 +2005,27 @@ impl<'a> Lower<'a> {
         };
 
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
+        let mut init_exec_pair: (Option<Value>, Option<Value>) = (None, None);
+        let mut init_vcc_pair: (Option<Value>, Option<Value>) = (None, None);
         for &(reg, v) in &self.x.p.inputs {
             match reg {
                 Reg::S(_) if self.params.contains_key(&v) => continue,
                 Reg::S(c) if c == EXEC => {
                     self.lp_set_both(Some(v), Val::I32(init_exec_lo));
+                    init_exec_pair.0 = Some(v);
                 }
                 Reg::S(c) if c == EXEC + 1 => {
                     self.lp_set_both(Some(v), Val::I32(init_exec_hi));
+                    init_exec_pair.1 = Some(v);
                 }
                 Reg::S(c) if c == VCC || c == VCC + 1 || c == M0 => {
                     let z = self.s.m.i32(0);
                     self.lp_set_both(Some(v), Val::I32(z));
+                    if c == VCC {
+                        init_vcc_pair.0 = Some(v);
+                    } else if c == VCC + 1 {
+                        init_vcc_pair.1 = Some(v);
+                    }
                 }
                 Reg::S(n) => {
                     let val = match io_inputs.get(&v) {
@@ -1289,6 +2062,21 @@ impl<'a> Lower<'a> {
                     }
                 },
             }
+        }
+        if let (Some(el), Some(eh)) = init_exec_pair {
+            self.lane_pair
+                .as_mut()
+                .unwrap()
+                .mask_bits
+                .insert((el, eh), init_exec_bits);
+        }
+        if let (Some(vl), Some(vh)) = init_vcc_pair {
+            let f = self.s.m.bool(false);
+            self.lane_pair
+                .as_mut()
+                .unwrap()
+                .mask_bits
+                .insert((vl, vh), (f, f));
         }
         Ok(())
     }
@@ -1432,53 +2220,288 @@ impl<'a> Lower<'a> {
                     _ => return Err(name),
                 })
             };
+            let (e_b_lo, e_b_hi) = self.lp_pair_mask_bits(
+                inst.read(Reg::S(EXEC)),
+                inst.read(Reg::S(EXEC + 1)),
+            )?;
+            let ((s_b_lo, s_b_hi), _) = self.lp_sop_mask_bits(inst, 0)?;
+            let combine_bit = |l: &mut Self, a: V, b: V| -> Result<V, Why> {
+                Ok(match f {
+                    "and" => l.lp_bool_and(c, a, b),
+                    "or" => l.lp_bool_or(c, a, b),
+                    "xor" => l.lp_bool_xor(c, a, b),
+                    "andn1" => {
+                        let na = l.lp_bool_not(c, a);
+                        l.lp_bool_and(c, na, b)
+                    }
+                    "andn2" => {
+                        let nb = l.lp_bool_not(c, b);
+                        l.lp_bool_and(c, a, nb)
+                    }
+                    "orn1" => {
+                        let na = l.lp_bool_not(c, a);
+                        l.lp_bool_or(c, na, b)
+                    }
+                    "orn2" => {
+                        let nb = l.lp_bool_not(c, b);
+                        l.lp_bool_or(c, a, nb)
+                    }
+                    "nand" => {
+                        let t = l.lp_bool_and(c, a, b);
+                        l.lp_bool_not(c, t)
+                    }
+                    "nor" => {
+                        let t = l.lp_bool_or(c, a, b);
+                        l.lp_bool_not(c, t)
+                    }
+                    "xnor" => {
+                        let t = l.lp_bool_xor(c, a, b);
+                        l.lp_bool_not(c, t)
+                    }
+                    _ => return Err(name),
+                })
+            };
             let new_lo = combine(self, s_lo, e_lo)?;
             let new_hi = combine(self, s_hi, e_hi)?;
-            let (saved_lo, saved_hi) = if is_saveexec {
-                (e_lo, e_hi)
+            let new_b_lo = combine_bit(self, s_b_lo, e_b_lo)?;
+            let new_b_hi = combine_bit(self, s_b_hi, e_b_hi)?;
+            let (saved_lo, saved_hi, saved_bits) = if is_saveexec {
+                (e_lo, e_hi, (e_b_lo, e_b_hi))
             } else {
-                (new_lo, new_hi)
+                (new_lo, new_hi, (new_b_lo, new_b_hi))
             };
             if let Some(dc) = dst_code
                 && dc != EXEC
             {
-                self.lp_set_both(inst.write(Reg::S(dc)), Val::I32(saved_lo));
-                self.lp_set_both(inst.write(Reg::S(dc + 1)), Val::I32(saved_hi));
+                let d_lo = inst.write(Reg::S(dc));
+                let d_hi = inst.write(Reg::S(dc + 1));
+                self.lp_set_both(d_lo, Val::I32(saved_lo));
+                self.lp_set_both(d_hi, Val::I32(saved_hi));
+                if let (Some(dv), Some(dh)) = (d_lo, d_hi) {
+                    self.lane_pair
+                        .as_mut()
+                        .unwrap()
+                        .mask_bits
+                        .insert((dv, dh), saved_bits);
+                }
             }
-            self.lp_set_both(inst.write(Reg::S(EXEC)), Val::I32(new_lo));
-            self.lp_set_both(inst.write(Reg::S(EXEC + 1)), Val::I32(new_hi));
-            let any = self.s.m.bin(c, Bin::Or, new_lo, new_hi);
-            let z = self.s.m.i32(0);
-            let scc = self.s.m.cmp(c, pred::NE, any, z);
+            let ex_w = inst.write(Reg::S(EXEC));
+            let ex_hi_w = inst.write(Reg::S(EXEC + 1));
+            self.lp_set_both(ex_w, Val::I32(new_lo));
+            self.lp_set_both(ex_hi_w, Val::I32(new_hi));
+            if let (Some(ev), Some(eh)) = (ex_w, ex_hi_w) {
+                self.lane_pair
+                    .as_mut()
+                    .unwrap()
+                    .mask_bits
+                    .insert((ev, eh), (new_b_lo, new_b_hi));
+            }
+            let scc = self.lp_any_true_bits(new_b_lo, new_b_hi);
             self.lp_set_both(scc_w, Val::Bit(scc));
+            if let (Some(ev), Some(eh)) = (ex_w, ex_hi_w) {
+                self.lane_pair
+                    .as_mut()
+                    .unwrap()
+                    .mask_any_true
+                    .insert((ev, eh), scc);
+            }
+            if !is_saveexec
+                && let Some(dc) = dst_code
+                && dc != EXEC
+                && let (Some(dv), Some(dh)) = (inst.write(Reg::S(dc)), inst.write(Reg::S(dc + 1)))
+            {
+                self.lane_pair
+                    .as_mut()
+                    .unwrap()
+                    .mask_any_true
+                    .insert((dv, dh), scc);
+            }
             return Ok(());
         }
 
         // 2. Extra 64-bit / conditional scalar instructions used on wave64 lane masks.
         match name {
-            "s_andn1_b64" | "s_orn1_b64" => {
+            "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_andn1_b64"
+            | "s_orn2_b64" | "s_orn1_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64"
+            | "s_not_b64"
+                if !self.lp_reads_divergent(inst) =>
+            {
                 let ones = self.s.m.i32(u32::MAX);
-                let op = if name == "s_andn1_b64" {
-                    Bin::And
-                } else {
-                    Bin::Or
-                };
                 let a0 = self.lp_sop_half(inst, 0, 0)?;
                 let a1 = self.lp_sop_half(inst, 0, 1)?;
-                let b0 = self.lp_sop_half(inst, 1, 0)?;
-                let b1 = self.lp_sop_half(inst, 1, 1)?;
-                let na0 = self.s.m.bin(c, Bin::Xor, a0, ones);
-                let na1 = self.s.m.bin(c, Bin::Xor, a1, ones);
-                let r0 = self.s.m.bin(c, op, na0, b0);
-                let r1 = self.s.m.bin(c, op, na1, b1);
-                if let Some(dc) = dst_code {
-                    self.lp_set_both(inst.write(Reg::S(dc)), Val::I32(r0));
-                    self.lp_set_both(inst.write(Reg::S(dc + 1)), Val::I32(r1));
+                let (r0, r1) = if name == "s_not_b64" {
+                    (
+                        self.s.m.bin(c, Bin::Xor, a0, ones),
+                        self.s.m.bin(c, Bin::Xor, a1, ones),
+                    )
+                } else {
+                    let mut x0 = a0;
+                    let mut x1 = a1;
+                    let mut y0 = self.lp_sop_half(inst, 1, 0)?;
+                    let mut y1 = self.lp_sop_half(inst, 1, 1)?;
+                    if name.contains("n1") {
+                        x0 = self.s.m.bin(c, Bin::Xor, x0, ones);
+                        x1 = self.s.m.bin(c, Bin::Xor, x1, ones);
+                    }
+                    if name.contains("n2") {
+                        y0 = self.s.m.bin(c, Bin::Xor, y0, ones);
+                        y1 = self.s.m.bin(c, Bin::Xor, y1, ones);
+                    }
+                    let op = match &name[2..5] {
+                        "and" | "nan" => Bin::And,
+                        "or_" | "orn" | "nor" => Bin::Or,
+                        _ => Bin::Xor,
+                    };
+                    let mut t0 = self.s.m.bin(c, op, x0, y0);
+                    let mut t1 = self.s.m.bin(c, op, x1, y1);
+                    if matches!(name, "s_nand_b64" | "s_nor_b64" | "s_xnor_b64") {
+                        t0 = self.s.m.bin(c, Bin::Xor, t0, ones);
+                        t1 = self.s.m.bin(c, Bin::Xor, t1, ones);
+                    }
+                    (t0, t1)
+                };
+                let dst_lo_w = dst_code.and_then(|dc| inst.write(Reg::S(dc)));
+                let dst_hi_w = dst_code.and_then(|dc| inst.write(Reg::S(dc + 1)));
+                if dst_code.is_some() {
+                    self.lp_set_both(dst_lo_w, Val::I32(r0));
+                    self.lp_set_both(dst_hi_w, Val::I32(r1));
                 }
-                let any = self.s.m.bin(c, Bin::Or, r0, r1);
-                let z = self.s.m.i32(0);
-                let scc = self.s.m.cmp(c, pred::NE, any, z);
-                self.lp_set_both(scc_w, Val::Bit(scc));
+                let dst_is_mask = dst_code.is_some_and(|dc| dc == EXEC || dc == VCC)
+                    || dst_lo_w.is_some_and(|w| self.x.st.masks.contains_key(&w));
+                let ((ab0, ab1), a_tracked) = self.lp_sop_mask_bits(inst, 0)?;
+                let (bb_opt, b_tracked) = if name == "s_not_b64" {
+                    (None, false)
+                } else {
+                    let (bb, bt) = self.lp_sop_mask_bits(inst, 1)?;
+                    (Some(bb), bt)
+                };
+                if dst_is_mask || a_tracked || b_tracked {
+                    let (rb0, rb1) = if name == "s_not_b64" {
+                        (self.lp_bool_not(c, ab0), self.lp_bool_not(c, ab1))
+                    } else {
+                        let (mut xb0, mut xb1) = (ab0, ab1);
+                        let (mut yb0, mut yb1) = bb_opt.unwrap();
+                        if name.contains("n1") {
+                            xb0 = self.lp_bool_not(c, xb0);
+                            xb1 = self.lp_bool_not(c, xb1);
+                        }
+                        if name.contains("n2") {
+                            yb0 = self.lp_bool_not(c, yb0);
+                            yb1 = self.lp_bool_not(c, yb1);
+                        }
+                        let (mut tb0, mut tb1) = match &name[2..5] {
+                            "and" | "nan" => {
+                                (self.lp_bool_and(c, xb0, yb0), self.lp_bool_and(c, xb1, yb1))
+                            }
+                            "or_" | "orn" | "nor" => {
+                                (self.lp_bool_or(c, xb0, yb0), self.lp_bool_or(c, xb1, yb1))
+                            }
+                            _ => (self.lp_bool_xor(c, xb0, yb0), self.lp_bool_xor(c, xb1, yb1)),
+                        };
+                        if matches!(name, "s_nand_b64" | "s_nor_b64" | "s_xnor_b64") {
+                            tb0 = self.lp_bool_not(c, tb0);
+                            tb1 = self.lp_bool_not(c, tb1);
+                        }
+                        (tb0, tb1)
+                    };
+                    if let (Some(dv), Some(dh)) = (dst_lo_w, dst_hi_w) {
+                        self.lane_pair
+                            .as_mut()
+                            .unwrap()
+                            .mask_bits
+                            .insert((dv, dh), (rb0, rb1));
+                    }
+                    let scc = self.lp_any_true_bits(rb0, rb1);
+                    self.lp_set_both(scc_w, Val::Bit(scc));
+                    if let (Some(dv), Some(dh)) = (dst_lo_w, dst_hi_w) {
+                        self.lane_pair
+                            .as_mut()
+                            .unwrap()
+                            .mask_any_true
+                            .insert((dv, dh), scc);
+                    }
+                } else {
+                    let any = self.s.m.bin(c, Bin::Or, r0, r1);
+                    let z = self.s.m.i32(0);
+                    let scc = self.s.m.cmp(c, pred::NE, any, z);
+                    self.lp_set_both(scc_w, Val::Bit(scc));
+                }
+                return Ok(());
+            }
+            "s_mov_b64" if !self.lp_reads_divergent(inst) => {
+                if let Some(dc) = dst_code {
+                    let d_lo = inst.write(Reg::S(dc));
+                    let d_hi = inst.write(Reg::S(dc + 1));
+                    for (h, w) in [(0u8, d_lo), (1u8, d_hi)] {
+                        let val = match self.lp_sop_half(inst, 0, h) {
+                            Ok(a) => Val::I32(a),
+                            Err(why) => Val::Missing(why),
+                        };
+                        self.lp_set_both(w, val);
+                    }
+                    let dst_is_mask = dc == EXEC
+                        || dc == VCC
+                        || d_lo.is_some_and(|w| self.x.st.masks.contains_key(&w));
+                    if let Ok((bits, tracked)) = self.lp_sop_mask_bits(inst, 0)
+                        && (dst_is_mask || tracked)
+                        && let (Some(dv), Some(dh)) = (d_lo, d_hi)
+                    {
+                        self.lane_pair
+                            .as_mut()
+                            .unwrap()
+                            .mask_bits
+                            .insert((dv, dh), bits);
+                        if let Some(&Operand::Scalar { code: sc, .. }) = src.first()
+                            && sc != NULL
+                            && let (Some(sl), Some(sh)) =
+                                (inst.read(Reg::S(sc)), inst.read(Reg::S(sc + 1)))
+                            && let Some(&any_v) = self
+                                .lane_pair
+                                .as_ref()
+                                .unwrap()
+                                .mask_any_true
+                                .get(&(sl, sh))
+                        {
+                            self.lane_pair
+                                .as_mut()
+                                .unwrap()
+                                .mask_any_true
+                                .insert((dv, dh), any_v);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            "s_cselect_b64" if !self.lp_reads_divergent(inst) => {
+                if let Some(dc) = dst_code {
+                    let cond = self.scc_in(inst)?;
+                    let d_lo = inst.write(Reg::S(dc));
+                    let d_hi = inst.write(Reg::S(dc + 1));
+                    let a0 = self.lp_sop_half(inst, 0, 0)?;
+                    let a1 = self.lp_sop_half(inst, 0, 1)?;
+                    let b0 = self.lp_sop_half(inst, 1, 0)?;
+                    let b1 = self.lp_sop_half(inst, 1, 1)?;
+                    let r0 = self.s.m.select(c, cond, a0, b0);
+                    let r1 = self.s.m.select(c, cond, a1, b1);
+                    self.lp_set_both(d_lo, Val::I32(r0));
+                    self.lp_set_both(d_hi, Val::I32(r1));
+                    let dst_is_mask = dc == EXEC
+                        || dc == VCC
+                        || d_lo.is_some_and(|w| self.x.st.masks.contains_key(&w));
+                    let ((ab0, ab1), at) = self.lp_sop_mask_bits(inst, 0)?;
+                    let ((bb0, bb1), bt) = self.lp_sop_mask_bits(inst, 1)?;
+                    if (dst_is_mask || at || bt)
+                        && let (Some(dv), Some(dh)) = (d_lo, d_hi)
+                    {
+                        let rb0 = self.s.m.select(c, cond, ab0, bb0);
+                        let rb1 = self.s.m.select(c, cond, ab1, bb1);
+                        self.lane_pair
+                            .as_mut()
+                            .unwrap()
+                            .mask_bits
+                            .insert((dv, dh), (rb0, rb1));
+                    }
+                }
                 return Ok(());
             }
             "s_flbit_i32_b64" => {
@@ -1498,6 +2521,24 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            "s_bcnt1_i32_b64" => {
+                let (a, b) = (self.lp_sop_half(inst, 0, 0)?, self.lp_sop_half(inst, 0, 1)?);
+                let i32t = self.s.t.i32;
+                let na = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
+                let nb = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
+                let r = self.s.m.bin(c, Bin::Add, na, nb);
+                if let Some(dc) = dst_code {
+                    self.lp_set_both(inst.write(Reg::S(dc)), Val::I32(r));
+                }
+                let scc = if let Ok(((b0, b1), true)) = self.lp_sop_mask_bits(inst, 0) {
+                    self.lp_any_true_bits(b0, b1)
+                } else {
+                    let z = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::NE, r, z)
+                };
+                self.lp_set_both(scc_w, Val::Bit(scc));
+                return Ok(());
+            }
             "s_bcnt0_i32_b64" | "s_ff0_i32_b64" => {
                 let ones = self.s.m.i32(u32::MAX);
                 let a_raw = self.lp_sop_half(inst, 0, 0)?;
@@ -1509,8 +2550,14 @@ impl<'a> Lower<'a> {
                     let na = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
                     let nb = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
                     let r = self.s.m.bin(c, Bin::Add, na, nb);
-                    let z = self.s.m.i32(0);
-                    let scc = self.s.m.cmp(c, pred::NE, r, z);
+                    let scc = if let Ok(((b0, b1), true)) = self.lp_sop_mask_bits(inst, 0) {
+                        let nb0 = self.lp_bool_not(c, b0);
+                        let nb1 = self.lp_bool_not(c, b1);
+                        self.lp_any_true_bits(nb0, nb1)
+                    } else {
+                        let z = self.s.m.i32(0);
+                        self.s.m.cmp(c, pred::NE, r, z)
+                    };
                     self.lp_set_both(scc_w, Val::Bit(scc));
                     r
                 } else {
@@ -1610,6 +2657,37 @@ impl<'a> Lower<'a> {
                     let r = self.s.m.select(c, cond, new, old);
                     self.lp_set_both(inst.write(Reg::S(dc + h)), Val::I32(r));
                 }
+                if name == "s_cmov_b64" {
+                    let d_lo = inst.write(Reg::S(dc));
+                    let d_hi = inst.write(Reg::S(dc + 1));
+                    let old_lo_v = inst.read(Reg::S(dc));
+                    let old_hi_v = inst.read(Reg::S(dc + 1));
+                    let old_tracked = match (old_lo_v, old_hi_v) {
+                        (Some(olv), Some(ohv)) => self
+                            .lane_pair
+                            .as_ref()
+                            .unwrap()
+                            .mask_bits
+                            .contains_key(&(olv, ohv)),
+                        _ => false,
+                    };
+                    let ((nb0, nb1), new_tracked) = self.lp_sop_mask_bits(inst, 0)?;
+                    let dst_is_mask = dc == EXEC
+                        || dc == VCC
+                        || d_lo.is_some_and(|w| self.x.st.masks.contains_key(&w));
+                    if (dst_is_mask || old_tracked || new_tracked)
+                        && let (Some(dv), Some(dh)) = (d_lo, d_hi)
+                    {
+                        let (ob0, ob1) = self.lp_pair_mask_bits(old_lo_v, old_hi_v)?;
+                        let rb0 = self.s.m.select(c, cond, nb0, ob0);
+                        let rb1 = self.s.m.select(c, cond, nb1, ob1);
+                        self.lane_pair
+                            .as_mut()
+                            .unwrap()
+                            .mask_bits
+                            .insert((dv, dh), (rb0, rb1));
+                    }
+                }
                 return Ok(());
             }
             "s_wqm_b64" => {
@@ -1695,11 +2773,14 @@ impl<'a> Lower<'a> {
                     _ => None,
                 }
             };
-            let exec_lo = self.i32_of(inst.read(Reg::S(EXEC)).ok_or("cmp EXEC_LO")?)?;
-            let exec_hi = self.i32_of(inst.read(Reg::S(EXEC + 1)).ok_or("cmp EXEC_HI")?)?;
+            let exec_lo_v = inst.read(Reg::S(EXEC));
+            let exec_hi_v = inst.read(Reg::S(EXEC + 1));
+            let exec_lo = self.i32_of(exec_lo_v.ok_or("cmp EXEC_LO")?)?;
+            let exec_hi = self.i32_of(exec_hi_v.ok_or("cmp EXEC_HI")?)?;
+            let (e_b_lo, e_b_hi) = self.lp_pair_mask_bits(exec_lo_v, exec_hi_v)?;
 
-            let (ballot_lo, ballot_hi) = if self.x.res.waterfall.compares.contains(&(b, i)) {
-                (exec_lo, exec_hi)
+            let (ballot_lo, ballot_hi, res_bits) = if self.x.res.waterfall.compares.contains(&(b, i)) {
+                (exec_lo, exec_hi, (e_b_lo, e_b_hi))
             } else {
                 let lo_w = code.and_then(|c| inst.write(Reg::S(c)));
                 self.compare(inst, rest)?;
@@ -1713,14 +2794,27 @@ impl<'a> Lower<'a> {
                     .unwrap_or_else(|| self.s.m.bool(false));
                 self.lp_swap_half();
                 r1?;
+                let c = self.cur;
+                let m_lo = self.lp_bool_and(c, bit_lo, e_b_lo);
+                let m_hi = self.lp_bool_and(c, bit_hi, e_b_hi);
                 (
-                    self.lp_ballot_masked(bit_lo, exec_lo),
-                    self.lp_ballot_masked(bit_hi, exec_hi),
+                    self.lp_ballot_bit(m_lo),
+                    self.lp_ballot_bit(m_hi),
+                    (m_lo, m_hi),
                 )
             };
             if let Some(dc) = code {
-                self.lp_set_both(inst.write(Reg::S(dc)), Val::I32(ballot_lo));
-                self.lp_set_both(inst.write(Reg::S(dc + 1)), Val::I32(ballot_hi));
+                let d_lo = inst.write(Reg::S(dc));
+                let d_hi = inst.write(Reg::S(dc + 1));
+                self.lp_set_both(d_lo, Val::I32(ballot_lo));
+                self.lp_set_both(d_hi, Val::I32(ballot_hi));
+                if let (Some(dv), Some(dh)) = (d_lo, d_hi) {
+                    self.lane_pair
+                        .as_mut()
+                        .unwrap()
+                        .mask_bits
+                        .insert((dv, dh), res_bits);
+                }
             }
             return Ok(());
         }
@@ -1942,8 +3036,10 @@ impl<'a> Lower<'a> {
 
         // 3. Regular & carry-producing VALU ops: single-eval when wave-uniform, skip dead
         //    halves, otherwise run half 0 then half 1 via O(1) swap.
-        let hguard_lo = self.lp_half_guard_of(inst.read(Reg::S(EXEC)))?;
-        let hguard_hi = self.lp_half_guard_of(inst.read(Reg::S(EXEC + 1)))?;
+        let (hguard_lo, hguard_hi) = self.lp_exec_guards_pair(
+            inst.read(Reg::S(EXEC)),
+            inst.read(Reg::S(EXEC + 1)),
+        )?;
         let carry_code = match v.carry {
             Some(Operand::Scalar { code, .. }) if code != NULL => Some(code),
             _ => None,
@@ -2012,12 +3108,23 @@ impl<'a> Lower<'a> {
         r1?;
 
         if let (Some(bl), Some(bh)) = (cbit_lo, cbit_hi) {
-            let exec_lo = self.i32_of(inst.read(Reg::S(EXEC)).ok_or("carry EXEC_LO")?)?;
-            let exec_hi = self.i32_of(inst.read(Reg::S(EXEC + 1)).ok_or("carry EXEC_HI")?)?;
-            let w_lo = self.lp_ballot_masked(bl, exec_lo);
-            let w_hi = self.lp_ballot_masked(bh, exec_hi);
+            let exec_lo_v = inst.read(Reg::S(EXEC));
+            let exec_hi_v = inst.read(Reg::S(EXEC + 1));
+            let (e_b_lo, e_b_hi) = self.lp_pair_mask_bits(exec_lo_v, exec_hi_v)?;
+            let c = self.cur;
+            let m_lo = self.lp_bool_and(c, bl, e_b_lo);
+            let m_hi = self.lp_bool_and(c, bh, e_b_hi);
+            let w_lo = self.lp_ballot_bit(m_lo);
+            let w_hi = self.lp_ballot_bit(m_hi);
             self.lp_set_both(carry_lo_w, Val::I32(w_lo));
             self.lp_set_both(carry_hi_w, Val::I32(w_hi));
+            if let (Some(cw), Some(ch)) = (carry_lo_w, carry_hi_w) {
+                self.lane_pair
+                    .as_mut()
+                    .unwrap()
+                    .mask_bits
+                    .insert((cw, ch), (m_lo, m_hi));
+            }
         }
         Ok(())
     }
@@ -2117,8 +3224,10 @@ impl<'a> Lower<'a> {
 
     /// Lowers `Fields::Buffer`, `Fields::Image`, or `Fields::Flat` across both halves.
     fn lp_mem_dual(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
-        let hguard_lo = self.lp_half_guard_of(inst.read(Reg::S(EXEC)))?;
-        let hguard_hi = self.lp_half_guard_of(inst.read(Reg::S(EXEC + 1)))?;
+        let (hguard_lo, hguard_hi) = self.lp_exec_guards_pair(
+            inst.read(Reg::S(EXEC)),
+            inst.read(Reg::S(EXEC + 1)),
+        )?;
 
         let run_one = |l: &mut Self| -> Result<(), Why> {
             match &inst.fields {
@@ -2230,21 +3339,39 @@ impl<'a> Lower<'a> {
                         (s, not_taken, taken)
                     }
                     "s_cbranch_execz" | "s_cbranch_execnz" => {
-                        let lo = self
-                            .i32_of(
-                                last.read(Reg::S(EXEC))
-                                    .ok_or_else(|| unsupported(offset, "exec branch"))?,
-                            )
-                            .map_err(|w| unsupported(offset, w))?;
-                        let hi = self
-                            .i32_of(
-                                last.read(Reg::S(EXEC + 1))
-                                    .ok_or_else(|| unsupported(offset, "exec branch"))?,
-                            )
-                            .map_err(|w| unsupported(offset, w))?;
-                        let any = self.s.m.bin(c, Bin::Or, lo, hi);
-                        let z = self.s.m.i32(0);
-                        let nz = self.s.m.cmp(c, pred::NE, any, z);
+                        let lo_v = last
+                            .read(Reg::S(EXEC))
+                            .ok_or_else(|| unsupported(offset, "exec branch"))?;
+                        let hi_v = last
+                            .read(Reg::S(EXEC + 1))
+                            .ok_or_else(|| unsupported(offset, "exec branch"))?;
+                        let nz = if let Some(&cached) = self
+                            .lane_pair
+                            .as_ref()
+                            .unwrap()
+                            .mask_any_true
+                            .get(&(lo_v, hi_v))
+                        {
+                            cached
+                        } else if let Some(&(b_lo, b_hi)) = self
+                            .lane_pair
+                            .as_ref()
+                            .unwrap()
+                            .mask_bits
+                            .get(&(lo_v, hi_v))
+                        {
+                            self.lp_any_true_bits(b_lo, b_hi)
+                        } else {
+                            let lo = self
+                                .i32_of(lo_v)
+                                .map_err(|w| unsupported(offset, w))?;
+                            let hi = self
+                                .i32_of(hi_v)
+                                .map_err(|w| unsupported(offset, w))?;
+                            let any = self.s.m.bin(c, Bin::Or, lo, hi);
+                            let z = self.s.m.i32(0);
+                            self.s.m.cmp(c, pred::NE, any, z)
+                        };
                         if last.name() == "s_cbranch_execnz" {
                             (nz, taken, not_taken)
                         } else {
@@ -2252,21 +3379,39 @@ impl<'a> Lower<'a> {
                         }
                     }
                     "s_cbranch_vccz" | "s_cbranch_vccnz" => {
-                        let lo = self
-                            .i32_of(
-                                last.read(Reg::S(VCC))
-                                    .ok_or_else(|| unsupported(offset, "vcc branch"))?,
-                            )
-                            .map_err(|w| unsupported(offset, w))?;
-                        let hi = self
-                            .i32_of(
-                                last.read(Reg::S(VCC + 1))
-                                    .ok_or_else(|| unsupported(offset, "vcc branch"))?,
-                            )
-                            .map_err(|w| unsupported(offset, w))?;
-                        let any = self.s.m.bin(c, Bin::Or, lo, hi);
-                        let z = self.s.m.i32(0);
-                        let nz = self.s.m.cmp(c, pred::NE, any, z);
+                        let lo_v = last
+                            .read(Reg::S(VCC))
+                            .ok_or_else(|| unsupported(offset, "vcc branch"))?;
+                        let hi_v = last
+                            .read(Reg::S(VCC + 1))
+                            .ok_or_else(|| unsupported(offset, "vcc branch"))?;
+                        let nz = if let Some(&cached) = self
+                            .lane_pair
+                            .as_ref()
+                            .unwrap()
+                            .mask_any_true
+                            .get(&(lo_v, hi_v))
+                        {
+                            cached
+                        } else if let Some(&(b_lo, b_hi)) = self
+                            .lane_pair
+                            .as_ref()
+                            .unwrap()
+                            .mask_bits
+                            .get(&(lo_v, hi_v))
+                        {
+                            self.lp_any_true_bits(b_lo, b_hi)
+                        } else {
+                            let lo = self
+                                .i32_of(lo_v)
+                                .map_err(|w| unsupported(offset, w))?;
+                            let hi = self
+                                .i32_of(hi_v)
+                                .map_err(|w| unsupported(offset, w))?;
+                            let any = self.s.m.bin(c, Bin::Or, lo, hi);
+                            let z = self.s.m.i32(0);
+                            self.s.m.cmp(c, pred::NE, any, z)
+                        };
                         if last.name() == "s_cbranch_vccnz" {
                             (nz, taken, not_taken)
                         } else {
@@ -2317,6 +3462,51 @@ impl<'a> Lower<'a> {
         let r1 = self.lp_fill_phi_list(&phis_hi);
         self.lp_swap_half();
         r1?;
+
+        // Fill 64-bit mask per-half `i1` phis (`lp.mask_bit_phis`).
+        let mask_phis = std::mem::take(&mut self.lane_pair.as_mut().unwrap().mask_bit_phis);
+        let lane_mask = self.lane_pair.as_ref().unwrap().lane_mask;
+        for (p_lo, p_hi, b, i_lo, i_hi) in mask_phis {
+            let phi_lo = &self.x.p.blocks[b].phis[i_lo];
+            let phi_hi = &self.x.p.blocks[b].phis[i_hi];
+            let mut inc_lo = Vec::new();
+            let mut inc_hi = Vec::new();
+            for (n, &q) in self.x.p.blocks[b].preds.iter().enumerate() {
+                if self.is_removed_rq_backedge(q, b) {
+                    continue;
+                }
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let arg_lo = phi_lo.args[n];
+                let arg_hi = phi_hi.args[n];
+                let (bl, bh) = if let Some(&bits) = self
+                    .lane_pair
+                    .as_ref()
+                    .unwrap()
+                    .mask_bits
+                    .get(&(arg_lo, arg_hi))
+                {
+                    bits
+                } else {
+                    let w_lo = match self.vals.get(&arg_lo).copied() {
+                        Some(Val::I32(x)) => x,
+                        _ => self.s.m.i32(0),
+                    };
+                    let w_hi = match self.vals.get(&arg_hi).copied() {
+                        Some(Val::I32(x)) => x,
+                        _ => self.s.m.i32(0),
+                    };
+                    (
+                        self.lp_word_bit_in(qb, w_lo, lane_mask),
+                        self.lp_word_bit_in(qb, w_hi, lane_mask),
+                    )
+                };
+                inc_lo.push((bl, qb));
+                inc_hi.push((bh, qb));
+            }
+            self.s.m.set_phi(p_lo, inc_lo);
+            self.s.m.set_phi(p_hi, inc_hi);
+        }
 
         // Fill RayQuery committed-field phis for both halves.
         let p = self.x.p;

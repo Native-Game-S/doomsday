@@ -2614,6 +2614,7 @@ impl DxilSim {
                     }
                     "dx.op.waveActiveOp.i32" => {
                         let op = Self::eval_val(m, w, args[2], 0).as_u32();
+                        let sop = Self::eval_val(m, w, args[3], 0).as_u32();
                         let mut acc = 0u32;
                         let mut first = true;
                         for lane in 0..32 {
@@ -2621,22 +2622,57 @@ impl DxilSim {
                             let v = Self::eval_val(m, w, args[1], lane).as_u32();
                             if first { acc = v; first = false; }
                             else {
-                                acc = match op {
-                                    0 => acc.wrapping_add(v),
-                                    2 => acc.min(v),
-                                    3 => acc.max(v),
+                                acc = match (op, sop) {
+                                    (0, _) => acc.wrapping_add(v),
+                                    (1, _) => acc.wrapping_mul(v),
+                                    (2, 0) => (acc as i32).min(v as i32) as u32,
+                                    (2, _) => acc.min(v),
+                                    (3, 0) => (acc as i32).max(v as i32) as u32,
+                                    (3, _) => acc.max(v),
                                     _ => acc,
                                 };
                             }
                         }
                         for lane in 0..32 { res[lane] = DVal::U32(acc); }
                     }
+                    "dx.op.waveActiveOp.f32" => {
+                        let op = Self::eval_val(m, w, args[2], 0).as_u32();
+                        let mut acc = 0.0f32;
+                        let mut first = true;
+                        for lane in 0..32 {
+                            if (mask >> lane) & 1 == 0 { continue; }
+                            let v = Self::eval_val(m, w, args[1], lane).as_f32();
+                            if first { acc = v; first = false; }
+                            else {
+                                acc = match op {
+                                    0 => acc + v,
+                                    1 => acc * v,
+                                    2 => acc.min(v),
+                                    3 => acc.max(v),
+                                    _ => acc,
+                                };
+                            }
+                        }
+                        for lane in 0..32 { res[lane] = DVal::U32(acc.to_bits()); }
+                    }
                     "dx.op.wavePrefixOp.i32" => {
-                        let mut acc = 0u32;
+                        let op = Self::eval_val(m, w, args[2], 0).as_u32();
+                        let mut acc = if op == 1 { 1u32 } else { 0u32 };
                         for lane in 0..32 {
                             if (mask >> lane) & 1 == 0 { continue; }
                             res[lane] = DVal::U32(acc);
-                            acc = acc.wrapping_add(Self::eval_val(m, w, args[1], lane).as_u32());
+                            let v = Self::eval_val(m, w, args[1], lane).as_u32();
+                            acc = if op == 1 { acc.wrapping_mul(v) } else { acc.wrapping_add(v) };
+                        }
+                    }
+                    "dx.op.wavePrefixOp.f32" => {
+                        let op = Self::eval_val(m, w, args[2], 0).as_u32();
+                        let mut acc = if op == 1 { 1.0f32 } else { 0.0f32 };
+                        for lane in 0..32 {
+                            if (mask >> lane) & 1 == 0 { continue; }
+                            res[lane] = DVal::U32(acc.to_bits());
+                            let v = Self::eval_val(m, w, args[1], lane).as_f32();
+                            acc = if op == 1 { acc * v } else { acc + v };
                         }
                     }
                     "dx.op.waveAllTrue" | "dx.op.waveActiveAllTrue" | "dx.op.waveAnyTrue" | "dx.op.waveActiveAnyTrue" => {
@@ -3627,6 +3663,7 @@ fn wave32_equiv_real_all_risk_classes() {
         ("CS_ComputeTerrainVisibility[6x6x1_non64]", "680101339da40905d52abcf25b67070a", [0, 0, 0], false),
         ("CS_CollectTriangles[local_waves+C]", "f4b4b3fb31f33455b3391c377410848b", [0, 0, 0], false),
         ("CS_UpdateProjDecalTrailAttachment_Nodes[B_SPIN+A1+A2+A3]", "6a1fea4a58b7dfb9b0864d6c91471c0d", [0, 0, 0], false),
+        ("CS_Prop_BatchCull[wave_sections_dead_scratch]", "9b0f7621f98dab7711c02eacd7bc2de1", [0, 0, 0], false),
     ];
     let keys: Vec<&str> = cases.iter().map(|c| c.1).collect();
     let Some(raw) = load_rpf_shaders(&keys) else {
