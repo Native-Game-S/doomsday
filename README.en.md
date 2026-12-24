@@ -2,6 +2,14 @@
 
 [简体中文](README.md) | **English**
 
+> **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
+>
+> **Status (`0.0.8`)**: installable; 3D free roam and driving work. Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 4 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+>
+> **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
+
+
+
 This is the public repository for `doomsday` (a native Windows / D3D12 port of the Xbox Series edition). It contains three parts:
 
 1. **Open-Source Launcher UI Shell** ([`tools/installer/`](tools/installer/), **MIT License**): single-EXE WPF installer and launcher UI, hardware/storage checks, cooking pipeline orchestration, resolution and native keyboard/mouse preferences, GitHub Releases auto-updater, and standalone regression tests.
