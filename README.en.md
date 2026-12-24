@@ -14,23 +14,25 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.7`)
+## Release Notes (`0.0.8`)
 
-### doomsday 0.0.7 Update (Verified on RTX 4060 Ti 16 GB: NVIDIA Ped Black Blotch Fix & Cross-Process PSO Reuse)
+### doomsday 0.0.8 Update (Audio Stutter & Cutscene Slow-Motion Fix + Cross-Vendor Performance Optimization)
 
-- **Eliminated NVIDIA Ped Clothing/Skin Black Triangles & Face Masks (Zero Runtime `DepthBias` Hacks, Zero Quality Loss)**:
-  - Disassembly of original Xbox RDNA2 shaders proved `SV_Position` uses unfused two-rounding `v_mac_f32`/`v_mad_f32` (bit-identical to `v_mul_f32 + v_add_f32`); lowering them to fused `FMad` caused NVIDIA to compile Depth-Prepass as 1-rounding `FFMA` while keeping G-Buffer as 2-rounding `FMUL+FADD`, producing `1..50 ULP` reverse-Z Early-Z rejection blotches;
-  - Updated the GPL-3.0 offline shader compiler (`tools/shader_compiler/`) to preserve strict unfused two-rounding `v_mad`/`v_mac` in geometry stages (VS/MS/GS; PS/CS untouched) and attach `!dx.precise` to all floating-point operations in the `SV_Position` backward slice (`25,905/25,905` validated on both Wave32 & Wave64 with `0` errors; **0 black blotches verified on RTX 4060 Ti 16 GB**).
-- **Fixed NVIDIA Cross-Process PSO Cache Reuse & `DXCache\*.toc` Flushing**:
-  - Deterministically pre-creates all `558/558` `G6PR RTS0` root signatures in ascending order immediately after `D3D12CreateDevice` across prewarm, selfcheck, and gameplay; writes wave-matched hot seed `pso_hot_seed_w{wave}_v6.bin` (`2,098` entries) in Step 8; switches clean exits to `ExitProcess(0)` so `nvwgf2umx.dll` runs `DLL_PROCESS_DETACH` and flushes `DXCache\*.toc`, and ensures active on-demand PSOs release on window close;
-  - **Verified on RTX 4060 Ti 16 GB + Windows 10 22H2**: full Step 8 `96,376/96,376` (`failed=0`) → standalone selfcheck **`120/120 PASS_FAST`** (`536.0 ms`, `DXCache +0.00 MiB`) → Cold Run #1 anchor foreground PSO wait dropped from `1,109 / 55,241 ms` to **`5 / 41.8 ms` (`-99.92%`)**, boot to 3D `84.7 s → 44.9 s` (Warm Run #2 **`39.7 s`**, `9 / 241.2 ms`), open-world steady-state `cold_compile = 0`.
-- **Incremental Upgrade**: Existing `0.0.4`–`0.0.6` users automatically skip Steps 1–5 (~280 GB assets & all 789 movies) and Step 7, re-running only Step 6 (shaders) and Step 8 (PSO prewarm); AMD RX 9070 1440p 1:1 steady-state remains `51.38 fps` with zero regression.
+- **Fixed Audio Stuttering/Tearing & Cutscene Slow-Motion (Zero Audio Quality Loss)**:
+  - Rebuilt convolution reverb with native AVX2+FMA SIMD and an independent async worker pool, offloaded Opus decoding to a native async pool, eliminated per-frame XMA2 heap allocations, replaced coarse mixer sleep with high-resolution deadline catch-up pacing, and clamped 14-thread thread-group affinity masks for 6-core/12-thread CPUs;
+  - **Verified**: RTX 4060 Ti 16 GB + i5-12490F (Win10 22H2) restores exact **`1.00×`** cutscene playback speed with zero spatial audio underruns in cutscenes and driving; RX 9070 (Win11) achieves zero audio underruns across downtown roaming and cutscenes (dense downtown peak on 6-core/12-thread CPUs retains `<0.6%` minor residual skips; subjective speaker/headphone listening on a visible desktop remains to be confirmed).
+- **Cross-Vendor Performance & Smoothness Improvements (Zero Quality/Resolution Downgrade)**:
+  - Merged redundant command-list Enhanced Barriers (~50% fewer barriers), pruned ~1.98M redundant Wave32 DXIL instructions offline, added dynamic `setMeshOutputCounts` across all 8,765 Mesh Shaders, and freed the CPU core previously saturated by the audio mixer;
+  - **1:1 Native Max Quality (No Upscaling)**: AMD RX 9070 1440p downtown roaming ~**`53 fps`** (1% low frame time `-22%`), driving ~**`50–51 fps`**; NVIDIA RTX 4060 Ti 16 GB (Win10 + i5-12490F) 1440p downtown ~**`23 fps`** (`+30%`, 1% low `-88%`), 1080p downtown ~**`28 fps`** (`+17%`, worst frame spike capped at `82 ms`).
+- **Incremental Upgrade & Hardware Scope**:
+  - Existing `0.0.7` users automatically skip ~280 GB of translated assets and all 789 movies, updating only shaders, the game executable, and PSO prewarm;
+  - Verified hardware remains **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**; 12 GB VRAM minimum (RX 6000+ / RTX 20+), 8 GB VRAM is below minimum spec, other AMD/NVIDIA models are not yet individually verified, and Intel GPUs are unsupported.
 
 ---
 
-## System Requirements (as of `0.0.7`)
+## System Requirements (as of `0.0.8`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.7`** (`v0.0.7`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.8`** (`v0.0.8`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -68,7 +70,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7), including `doomsday-0.0.7.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8), including `doomsday-0.0.8.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -188,7 +190,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.4` (`seq=740`, [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 | `doomsday-0.0.5` (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 | `doomsday-0.0.6` (`seq=745`, [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| **`doomsday-0.0.7`** (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
+| `doomsday-0.0.7` (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
+| **`doomsday-0.0.8`** (`seq=766`, [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)) | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | Cross-vendor offline passes (OPT2–OPT4): Wave32 static-safe `max_min`/`fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard sinking / dead-half skip / uniform single-evaluation, and dynamic `setMeshOutputCounts` with redundant prologue `emitIndices` elimination across all 8,765 Mesh Shaders. |
 
 ---
 

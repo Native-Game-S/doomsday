@@ -24,6 +24,11 @@ Summary of Prominent Modifications (per GPL-3.0 §5(a))
 - Geometry-stage unfused two-rounding `v_mad_f32`/`v_mac_f32` lowering and
   `!dx.precise` metadata preservation across the `SV_Position` backward slice
   for cross-vendor Depth-Prepass / G-Buffer Early-Z invariance.
+- Cross-vendor generic DXIL optimization passes: Wave32 static-safe `max_min`/
+  `fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard
+  sinking / dead-half skip / uniform single-evaluation, and dynamic
+  `setMeshOutputCounts` with redundant prologue `emitIndices` elimination
+  across all 8,765 Mesh Shaders.
 - Removal of unused Vulkan SPIR-V backend (`src/spirv/`).
 
 Process-Isolation Boundary

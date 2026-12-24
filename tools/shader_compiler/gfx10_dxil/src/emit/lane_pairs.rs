@@ -30,6 +30,17 @@ use crate::native::{HwStage, NativeProgram, StageIo};
 use crate::resource::Resources;
 use crate::structure::Structured;
 
+/// Per-half execution guard status for a console instruction in lane-pair mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HalfGuard {
+    /// All 32 console lanes in this half are statically active (`EXEC` word == `-1`).
+    Full,
+    /// Dynamic per-lane active predicate (`(EXEC_word & lane_mask) != 0`).
+    Cond(V),
+    /// All 32 console lanes in this half are statically inactive (`EXEC` word == `0`).
+    Dead,
+}
+
 /// Per-lowering state for 2-to-1 console Wave64 -> host Wave32 lowering.
 pub(super) struct LanePairState {
     pub(super) vals_hi: HashMap<Value, Val>,
@@ -45,6 +56,10 @@ pub(super) struct LanePairState {
     pub(super) lane_mask: V,
     pub(super) lane_below_mask: V,
     pub(super) waterfall_tainted: HashSet<Value>,
+    /// For each console IR SSA `Value(id)`, the maximum instruction index in its
+    /// defining block where it is read, or `u32::MAX` if read in another block
+    /// or by any phi. Used for O(1) batch escape queries in half-region batching.
+    pub(super) val_max_use_in_def_blk: Vec<u32>,
 }
 
 /// Computes the set of VGPR SSA values provably uniform across all 64 lanes of a
@@ -366,18 +381,368 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::NE, masked, zero)
     }
 
+    /// Computes the per-half execution guard status (`Full`, `Cond(g)`, or `Dead`)
+    /// from an explicit `EXEC` half SSA value.
+    fn lp_half_guard_of(&mut self, ev: Option<Value>) -> Result<HalfGuard, Why> {
+        let Some(ev) = ev else {
+            return Ok(HalfGuard::Full);
+        };
+        let word = self.i32_of(ev)?;
+        match self.s.m.int_value(word) {
+            Some(-1) => Ok(HalfGuard::Full),
+            Some(0) => Ok(HalfGuard::Dead),
+            _ => {
+                let lane_mask = self.lane_pair.as_ref().expect("lane_pair").lane_mask;
+                let bit = self.lp_word_bit(word, lane_mask);
+                match self.s.m.int_value(bit) {
+                    Some(0) => Ok(HalfGuard::Dead),
+                    Some(_) => Ok(HalfGuard::Full),
+                    None => Ok(HalfGuard::Cond(bit)),
+                }
+            }
+        }
+    }
+
     /// Computes the per-lane `Option<V>` guard for `inst` in half `half` (`0` or `1`)
     /// from `inst`'s explicit `EXEC` read. Returns `None` when `EXEC` half is statically `-1`.
     fn lp_exec_guard(&mut self, inst: &Inst, half: u8) -> Result<Option<V>, Why> {
-        let Some(ev) = inst.read(Reg::S(EXEC + half)) else {
+        match self.lp_half_guard_of(inst.read(Reg::S(EXEC + half)))? {
+            HalfGuard::Full => Ok(None),
+            HalfGuard::Cond(g) => Ok(Some(g)),
+            HalfGuard::Dead => Ok(Some(self.s.m.bool(false))),
+        }
+    }
+
+    /// Resolves dead-half guarded VGPR writes for `inst` without emitting any ALU/memory op:
+    /// each VGPR written by `inst` retains its previous SSA value (or `0` if none).
+    fn lp_keep_old_vgpr_writes(&mut self, inst: &Inst) {
+        for &(reg, w) in &inst.writes {
+            if !matches!(reg, Reg::V(_)) {
+                continue;
+            }
+            if let Some(old_v) = inst.read(reg) {
+                if let Some(&val) = self.vals.get(&old_v) {
+                    self.vals.insert(w, val);
+                    if let Some(&f) = self.floats.get(&old_v) {
+                        self.floats.insert(w, f);
+                    }
+                    continue;
+                }
+                if let Ok(ov) = self.i32_of(old_v) {
+                    self.vals.insert(w, Val::I32(ov));
+                    continue;
+                }
+            }
+            let z = self.s.m.i32(0);
+            self.vals.insert(w, Val::I32(z));
+        }
+    }
+
+    /// Mirrors every value (and tracked float) written by `inst` from `self` into `lp.*_hi`.
+    fn lp_mirror_writes_with_floats(&mut self, inst: &Inst) {
+        let lp = self.lane_pair.as_mut().expect("lane_pair");
+        for &(_, w) in &inst.writes {
+            if let Some(&val) = self.vals.get(&w) {
+                lp.vals_hi.insert(w, val);
+            }
+            if let Some(&f) = self.floats.get(&w) {
+                lp.floats_hi.insert(w, f);
+            } else {
+                lp.floats_hi.remove(&w);
+            }
+        }
+    }
+
+    /// True if `v` currently maps to the exact same resolved `Val` in both half 0 and half 1.
+    fn lp_val_same_both(&self, v: Value) -> bool {
+        let lp = self.lane_pair.as_ref().expect("lane_pair");
+        if lp.waterfall_tainted.contains(&v) {
+            return false;
+        }
+        match (self.vals.get(&v), lp.vals_hi.get(&v)) {
+            (Some(Val::I32(a)), Some(Val::I32(b))) => a == b,
+            (Some(Val::Bit(a)), Some(Val::Bit(b))) => a == b,
+            (None, None) if self.params.contains_key(&v) => true,
+            _ => false,
+        }
+    }
+
+    /// True if `inst` depends on `cur_half` via 64-bit mask bit extraction or lane index,
+    /// so it cannot be single-evaluated across halves even if scalar/VGPR inputs match.
+    fn lp_reads_half_mask(inst: &Inst) -> bool {
+        let name = inst.name();
+        matches!(
+            name,
+            "v_cndmask_b32"
+                | "v_add_co_ci_u32"
+                | "v_sub_co_ci_u32"
+                | "v_subrev_co_ci_u32"
+                | "v_div_fmas_f32"
+                | "v_div_scale_f32"
+                | "v_div_scale_f64"
+        ) || name.contains("mbcnt")
+            || name.contains("lane")
+    }
+
+    /// True if `inst` is a pure per-lane VGPR-writing instruction (regular VALU or
+    /// read-only explicit-LOD memory/texture load) safe for half-region batching.
+    fn lp_is_batchable_pure(inst: &Inst) -> Option<bool> {
+        // Must have explicit EXEC reads and write at least one VGPR, and ONLY VGPRs.
+        if inst.read(Reg::S(EXEC)).is_none() || inst.read(Reg::S(EXEC + 1)).is_none() {
+            return None;
+        }
+        if inst.writes.is_empty() || inst.writes.iter().any(|&(r, _)| !matches!(r, Reg::V(_))) {
+            return None;
+        }
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Valu(v) => {
+                if v.dpp.is_some()
+                    || matches!(v.carry, Some(Operand::Scalar { code, .. }) if code != NULL)
+                    || name.starts_with("v_cmp_")
+                    || name.starts_with("v_cmpx_")
+                    || matches!(
+                        name,
+                        "v_readlane_b32"
+                            | "v_writelane_b32"
+                            | "v_readfirstlane_b32"
+                            | "v_mbcnt_lo_u32_b32"
+                            | "v_mbcnt_hi_u32_b32"
+                            | "v_permlane16_b32"
+                            | "v_permlanex16_b32"
+                            | "v_add_f64"
+                            | "v_mul_f64"
+                    )
+                {
+                    return None;
+                }
+                Some(false)
+            }
+            Fields::Buffer {
+                lds: false,
+                tfe: false,
+                ..
+            } if name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_") => Some(true),
+            Fields::Flat { .. } if name.starts_with("global_load_") => Some(true),
+            Fields::Image { .. }
+                if name.starts_with("image_load")
+                    || name.starts_with("image_get_resinfo")
+                    || name.starts_with("image_gather4")
+                    || name.starts_with("image_sample_lz")
+                    || name.starts_with("image_sample_l")
+                    || name.starts_with("image_sample_c_lz")
+                    || name.starts_with("image_sample_c_l")
+                    || name.starts_with("image_sample_d")
+                    || name.starts_with("image_sample_c_d") =>
+            {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// Emits one batch-eligible pure instruction for the active half (with `cur_guard = None`).
+    fn lp_emit_batch_one(&mut self, b: usize, j: usize) {
+        let inst: &'a Inst = &self.x.p.blocks[b].insts[j];
+        let r: Result<(), Why> = match &inst.fields {
+            Fields::Valu(_) => self.valu(inst, b, j),
+            Fields::Buffer { .. } => self.buffer(inst, b, j),
+            Fields::Image { .. } => self.image(inst, b, j),
+            Fields::Flat { .. } => self.flat(inst, b, j),
+            _ => unreachable!(),
+        };
+        if let Err(why) = r {
+            for &(_, w) in &inst.writes {
+                self.vals.insert(w, Val::Missing(why));
+                self.floats.remove(&w);
+            }
+        }
+    }
+
+    /// Executes batched run `start..end` for the currently active half under `guard`,
+    /// creating merge phis ONLY for escaping writes.
+    fn lp_run_batch_half(
+        &mut self,
+        b: usize,
+        start: usize,
+        end: usize,
+        guard: HalfGuard,
+        written_all: &[Value],
+        escapes: &[(Value, Option<Value>)],
+    ) {
+        match guard {
+            HalfGuard::Dead => {
+                for &(w, pre) in escapes {
+                    if let Some(pv) = pre {
+                        if let Some(&val) = self.vals.get(&pv) {
+                            self.vals.insert(w, val);
+                            if let Some(&f) = self.floats.get(&pv) {
+                                self.floats.insert(w, f);
+                            } else {
+                                self.floats.remove(&w);
+                            }
+                            continue;
+                        }
+                        if let Ok(ov) = self.i32_of(pv) {
+                            self.vals.insert(w, Val::I32(ov));
+                            self.floats.remove(&w);
+                            continue;
+                        }
+                    }
+                    let z = self.s.m.i32(0);
+                    self.vals.insert(w, Val::I32(z));
+                    self.floats.remove(&w);
+                }
+            }
+            HalfGuard::Full => {
+                self.lane_pair.as_mut().unwrap().cur_guard = None;
+                for j in start..end {
+                    self.lp_emit_batch_one(b, j);
+                }
+            }
+            HalfGuard::Cond(g) => {
+                // Resolve pre-batch `outside` values in `head` BEFORE splitting the block so
+                // every incoming value strictly dominates the merge block.
+                let outs: Vec<V> = escapes
+                    .iter()
+                    .map(|&(_, pre)| {
+                        pre.and_then(|pv| self.i32_of(pv).ok())
+                            .unwrap_or_else(|| self.s.m.i32(0))
+                    })
+                    .collect();
+
+                let at = self.begin_guarded(Some(g));
+                self.lane_pair.as_mut().unwrap().cur_guard = None;
+                for j in start..end {
+                    self.lp_emit_batch_one(b, j);
+                }
+
+                let mut phi_targets: Vec<Value> = Vec::with_capacity(escapes.len());
+                let mut phi_pairs: Vec<(V, V)> = Vec::with_capacity(escapes.len());
+                for (idx, &(w, _)) in escapes.iter().enumerate() {
+                    if let Some(Val::I32(inside)) = self.vals.get(&w).copied() {
+                        phi_targets.push(w);
+                        phi_pairs.push((inside, outs[idx]));
+                    }
+                }
+                let merged = self.end_guarded(at, &phi_pairs);
+                for (w, phi_v) in phi_targets.into_iter().zip(merged) {
+                    self.vals.insert(w, Val::I32(phi_v));
+                }
+                // Clear floats written inside the `then` block so nothing outside can
+                // reference a `then`-block float across the merge without dominating.
+                for &w in written_all {
+                    self.floats.remove(&w);
+                }
+            }
+        }
+    }
+
+    /// Attempts to batch a maximal contiguous run of pure-local VGPR instructions
+    /// sharing the same `EXEC` pair at `b.insts[start..]`, running all of half 0
+    /// under a single guard (or unguarded) followed by all of half 1. Returns
+    /// `Ok(Some(end))` when a batch was emitted.
+    fn lp_try_batch_run(&mut self, b: usize, start: usize) -> Result<Option<usize>, Stop> {
+        let insts = &self.x.p.blocks[b].insts;
+        let first = &insts[start];
+        let Some(first_mem) = Self::lp_is_batchable_pure(first) else {
             return Ok(None);
         };
-        let word = self.i32_of(ev)?;
-        if self.s.m.int_value(word) == Some(-1) {
+        let exec_lo_v = first.read(Reg::S(EXEC));
+        let exec_hi_v = first.read(Reg::S(EXEC + 1));
+
+        let mut end = start + 1;
+        let mut mem_count = usize::from(first_mem);
+        while end < insts.len() {
+            let inst = &insts[end];
+            let Some(is_mem) = Self::lp_is_batchable_pure(inst) else {
+                break;
+            };
+            if inst.read(Reg::S(EXEC)) != exec_lo_v || inst.read(Reg::S(EXEC + 1)) != exec_hi_v {
+                break;
+            }
+            mem_count += usize::from(is_mem);
+            end += 1;
+        }
+        let len = end - start;
+        let offset = first.machine.offset;
+        let guard_lo = self
+            .lp_half_guard_of(exec_lo_v)
+            .map_err(|w| unsupported(offset, w))?;
+        let guard_hi = self
+            .lp_half_guard_of(exec_hi_v)
+            .map_err(|w| unsupported(offset, w))?;
+
+        // Only batch when a half is statically `Dead` (100% dead-half elision) or
+        // when BOTH halves are statically `Full` (halves peak temporary VGPR live
+        // range with zero extra blocks or merge phis). Never split `Cond` runs into
+        // `CondBr` diamonds, which inflate blocks/phis/bitcasts and defeat
+        // `sink_guarded_selects`.
+        let should_batch = match (guard_lo, guard_hi) {
+            (HalfGuard::Dead, _) | (_, HalfGuard::Dead) => true,
+            (HalfGuard::Full, HalfGuard::Full) => len >= 4,
+            _ => false,
+        };
+        if !should_batch {
             return Ok(None);
         }
-        let lane_mask = self.lane_pair.as_ref().expect("lane_pair").lane_mask;
-        Ok(Some(self.lp_word_bit(word, lane_mask)))
+
+        // Compute pre-batch old values and escaping writes for `start..end`.
+        let mut written_pre: HashMap<Value, Option<Value>> = HashMap::with_capacity(len * 2);
+        let mut written_all: Vec<Value> = Vec::with_capacity(len * 2);
+        let mut escapes: Vec<(Value, Option<Value>)> = Vec::new();
+        {
+            let max_use = &self.lane_pair.as_ref().unwrap().val_max_use_in_def_blk;
+            for inst in &insts[start..end] {
+                for &(reg, w) in &inst.writes {
+                    let pre = match inst.read(reg) {
+                        Some(prev) => *written_pre.get(&prev).unwrap_or(&Some(prev)),
+                        None => None,
+                    };
+                    written_pre.insert(w, pre);
+                    written_all.push(w);
+                    if max_use.get(w.0 as usize).copied().unwrap_or(u32::MAX) >= end as u32 {
+                        escapes.push((w, pre));
+                    }
+                }
+            }
+        }
+
+        // If both halves have the exact same guard and every external input is identical
+        // across halves (with no memory/descriptor or half-mask ops), run once and mirror!
+        let batch_uniform = guard_lo == guard_hi
+            && guard_lo != HalfGuard::Dead
+            && mem_count == 0
+            && insts[start..end].iter().all(|inst| {
+                !Self::lp_reads_half_mask(inst)
+                    && inst.reads.iter().all(|&(r, rv)| {
+                        matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                            || written_pre.contains_key(&rv)
+                            || self.lp_val_same_both(rv)
+                    })
+            });
+
+        if batch_uniform {
+            self.lp_run_batch_half(b, start, end, guard_lo, &written_all, &escapes);
+            let lp = self.lane_pair.as_mut().unwrap();
+            for &(w, _) in &escapes {
+                if let Some(&val) = self.vals.get(&w) {
+                    lp.vals_hi.insert(w, val);
+                }
+                if let Some(&f) = self.floats.get(&w) {
+                    lp.floats_hi.insert(w, f);
+                } else {
+                    lp.floats_hi.remove(&w);
+                }
+            }
+            return Ok(Some(end));
+        }
+
+        self.lp_run_batch_half(b, start, end, guard_lo, &written_all, &escapes);
+        self.lp_swap_half();
+        self.lp_run_batch_half(b, start, end, guard_hi, &written_all, &escapes);
+        self.lp_swap_half();
+        Ok(Some(end))
     }
 
     /// Reads 32-bit `WaveActiveBallot(bit).x & exec_word` in `self.cur`.
@@ -681,8 +1046,14 @@ impl<'a> Lower<'a> {
                 }
             }
 
-            for i in 0..p.blocks[b].insts.len() {
+            let mut i = 0;
+            while i < p.blocks[b].insts.len() {
+                if let Some(next_i) = self.lp_try_batch_run(b, i)? {
+                    i = next_i;
+                    continue;
+                }
                 self.lp_inst(b, i)?;
+                i += 1;
             }
 
             if num_walks > 0 {
@@ -768,6 +1139,54 @@ impl<'a> Lower<'a> {
             (e_lo, e_hi)
         };
 
+        // Precompute O(1) per-Value escape table across console IR blocks.
+        let mut max_val_id = 0usize;
+        for &(_, v) in &self.x.p.inputs {
+            max_val_id = max_val_id.max(v.0 as usize + 1);
+        }
+        for blk in &self.x.p.blocks {
+            for phi in &blk.phis {
+                max_val_id = max_val_id.max(phi.value.0 as usize + 1);
+                for &a in &phi.args {
+                    max_val_id = max_val_id.max(a.0 as usize + 1);
+                }
+            }
+            for inst in &blk.insts {
+                for &(_, v) in inst.reads.iter().chain(&inst.writes) {
+                    max_val_id = max_val_id.max(v.0 as usize + 1);
+                }
+            }
+        }
+        let mut def_blk = vec![u32::MAX; max_val_id];
+        for (bi, blk) in self.x.p.blocks.iter().enumerate() {
+            for phi in &blk.phis {
+                def_blk[phi.value.0 as usize] = bi as u32;
+            }
+            for inst in &blk.insts {
+                for &(_, w) in &inst.writes {
+                    def_blk[w.0 as usize] = bi as u32;
+                }
+            }
+        }
+        let mut val_max_use_in_def_blk = vec![0u32; max_val_id];
+        for (bi, blk) in self.x.p.blocks.iter().enumerate() {
+            for phi in &blk.phis {
+                for &a in &phi.args {
+                    val_max_use_in_def_blk[a.0 as usize] = u32::MAX;
+                }
+            }
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                for &(_, rv) in &inst.reads {
+                    let slot = &mut val_max_use_in_def_blk[rv.0 as usize];
+                    if def_blk[rv.0 as usize] != bi as u32 {
+                        *slot = u32::MAX;
+                    } else if *slot != u32::MAX {
+                        *slot = (*slot).max(ii as u32);
+                    }
+                }
+            }
+        }
+
         self.lane_pair = Some(LanePairState {
             vals_hi: HashMap::new(),
             floats_hi: HashMap::new(),
@@ -782,6 +1201,7 @@ impl<'a> Lower<'a> {
             lane_mask,
             lane_below_mask,
             waterfall_tainted,
+            val_max_use_in_def_blk,
         });
 
         let [cx, cy, cz] = console_threads;
@@ -1520,9 +1940,10 @@ impl<'a> Lower<'a> {
             _ => {}
         }
 
-        // 3. Regular & carry-producing VALU ops: run half 0 then half 1 via O(1) swap.
-        let guard_lo = self.lp_exec_guard(inst, 0)?;
-        let guard_hi = self.lp_exec_guard(inst, 1)?;
+        // 3. Regular & carry-producing VALU ops: single-eval when wave-uniform, skip dead
+        //    halves, otherwise run half 0 then half 1 via O(1) swap.
+        let hguard_lo = self.lp_half_guard_of(inst.read(Reg::S(EXEC)))?;
+        let hguard_hi = self.lp_half_guard_of(inst.read(Reg::S(EXEC + 1)))?;
         let carry_code = match v.carry {
             Some(Operand::Scalar { code, .. }) if code != NULL => Some(code),
             _ => None,
@@ -1530,14 +1951,62 @@ impl<'a> Lower<'a> {
         let carry_lo_w = carry_code.and_then(|c| inst.write(Reg::S(c)));
         let carry_hi_w = carry_code.and_then(|c| inst.write(Reg::S(c + 1)));
 
-        self.lane_pair.as_mut().unwrap().cur_guard = guard_lo;
-        self.valu(inst, b, i)?;
-        let cbit_lo = carry_lo_w.and_then(|w| self.lane_bits.remove(&w));
+        // Single-eval fast path: no carry, no DPP, no half-mask op, same guard, and every
+        // non-EXEC read has the exact same value in both halves.
+        if carry_code.is_none()
+            && v.dpp.is_none()
+            && hguard_lo == hguard_hi
+            && hguard_lo != HalfGuard::Dead
+            && !Self::lp_reads_half_mask(inst)
+            && inst.reads.iter().all(|&(r, rv)| {
+                matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || self.lp_val_same_both(rv)
+            })
+        {
+            let g = match hguard_lo {
+                HalfGuard::Full => None,
+                HalfGuard::Cond(g) => Some(g),
+                HalfGuard::Dead => unreachable!(),
+            };
+            self.lane_pair.as_mut().unwrap().cur_guard = g;
+            self.valu(inst, b, i)?;
+            self.lane_pair.as_mut().unwrap().cur_guard = None;
+            self.lp_mirror_writes_with_floats(inst);
+            return Ok(());
+        }
+
+        let cbit_lo = match hguard_lo {
+            HalfGuard::Dead => {
+                self.lp_keep_old_vgpr_writes(inst);
+                carry_lo_w.map(|_| self.s.m.bool(false))
+            }
+            HalfGuard::Full | HalfGuard::Cond(_) => {
+                let g = match hguard_lo {
+                    HalfGuard::Cond(g) => Some(g),
+                    _ => None,
+                };
+                self.lane_pair.as_mut().unwrap().cur_guard = g;
+                self.valu(inst, b, i)?;
+                carry_lo_w.and_then(|w| self.lane_bits.remove(&w))
+            }
+        };
 
         self.lp_swap_half();
-        self.lane_pair.as_mut().unwrap().cur_guard = guard_hi;
-        let r1 = self.valu(inst, b, i);
-        let cbit_hi = carry_lo_w.and_then(|w| self.lane_bits.remove(&w));
+        let (r1, cbit_hi) = match hguard_hi {
+            HalfGuard::Dead => {
+                self.lp_keep_old_vgpr_writes(inst);
+                (Ok(()), carry_lo_w.map(|_| self.s.m.bool(false)))
+            }
+            HalfGuard::Full | HalfGuard::Cond(_) => {
+                let g = match hguard_hi {
+                    HalfGuard::Cond(g) => Some(g),
+                    _ => None,
+                };
+                self.lane_pair.as_mut().unwrap().cur_guard = g;
+                let r1 = self.valu(inst, b, i);
+                let cb = carry_lo_w.and_then(|w| self.lane_bits.remove(&w));
+                (r1, cb)
+            }
+        };
         self.lane_pair.as_mut().unwrap().cur_guard = None;
         self.lp_swap_half();
         r1?;
@@ -1648,8 +2117,8 @@ impl<'a> Lower<'a> {
 
     /// Lowers `Fields::Buffer`, `Fields::Image`, or `Fields::Flat` across both halves.
     fn lp_mem_dual(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
-        let guard_lo = self.lp_exec_guard(inst, 0)?;
-        let guard_hi = self.lp_exec_guard(inst, 1)?;
+        let hguard_lo = self.lp_half_guard_of(inst.read(Reg::S(EXEC)))?;
+        let hguard_hi = self.lp_half_guard_of(inst.read(Reg::S(EXEC + 1)))?;
 
         let run_one = |l: &mut Self| -> Result<(), Why> {
             match &inst.fields {
@@ -1661,12 +2130,31 @@ impl<'a> Lower<'a> {
             }
         };
 
-        self.lane_pair.as_mut().unwrap().cur_guard = guard_lo;
-        run_one(self)?;
+        match hguard_lo {
+            HalfGuard::Dead => self.lp_keep_old_vgpr_writes(inst),
+            HalfGuard::Full | HalfGuard::Cond(_) => {
+                self.lane_pair.as_mut().unwrap().cur_guard = match hguard_lo {
+                    HalfGuard::Cond(g) => Some(g),
+                    _ => None,
+                };
+                run_one(self)?;
+            }
+        }
 
         self.lp_swap_half();
-        self.lane_pair.as_mut().unwrap().cur_guard = guard_hi;
-        let r1 = run_one(self);
+        let r1 = match hguard_hi {
+            HalfGuard::Dead => {
+                self.lp_keep_old_vgpr_writes(inst);
+                Ok(())
+            }
+            HalfGuard::Full | HalfGuard::Cond(_) => {
+                self.lane_pair.as_mut().unwrap().cur_guard = match hguard_hi {
+                    HalfGuard::Cond(g) => Some(g),
+                    _ => None,
+                };
+                run_one(self)
+            }
+        };
         self.lane_pair.as_mut().unwrap().cur_guard = None;
         self.lp_swap_half();
         r1

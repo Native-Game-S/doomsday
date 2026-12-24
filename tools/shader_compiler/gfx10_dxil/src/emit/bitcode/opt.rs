@@ -394,7 +394,7 @@ impl Module {
                     let mut changed = self.merge(passes);
                     if passes & FOLD != 0 {
                         changed |= self.prune();
-                        if round == 0 {
+                        if round <= 1 {
                             changed |= self.sink_guarded_selects();
                         }
                     }
@@ -420,6 +420,19 @@ impl Module {
         }
         if passes & REUSE != 0 && self.float_through_phi_select() && passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) {
+            let mut trimmed_any = false;
+            for _ in 0..4 {
+                if !self.trim_max_min_signed_zero_guard() {
+                    break;
+                }
+                trimmed_any = true;
+                self.drop_dead();
+            }
+            if trimmed_any && passes & REUSE != 0 && self.float_through_phi_select() {
+                self.drop_dead();
+            }
         }
     }
 
@@ -3044,6 +3057,303 @@ impl Module {
         true
     }
 
+    /// Matches the Wave32 `max_min` signed-zero fixup emitted by `lower.rs::max_min`
+    /// (`select(cmp EQ (and (or(ia, ib), 0x7FFF_FFFF), 0), signed_zero, FMax/FMin(a, b))`,
+    /// including constant-folded forms when one operand is `±0.0`) and returns
+    /// `Some((r, a, b))` where `r` is the underlying `FMax`/`FMin` result.
+    fn match_max_min_zero_guard(&self, sel_id: u32) -> Option<(V, V, V)> {
+        let Op::Select(cond_v, signed_v, r) = self.insts[sel_id as usize].op else {
+            return None;
+        };
+        let V::Inst(ri) = r else { return None };
+        let Op::Call(rf, rargs) = &self.insts[ri as usize].op else {
+            return None;
+        };
+        if self.funcs[*rf as usize].name != "dx.op.binary.f32" || rargs.len() != 3 {
+            return None;
+        }
+        if !matches!(self.int_k(rargs[0]), Some((32, 35 | 36))) {
+            return None;
+        }
+        let (a, b) = (rargs[1], rargs[2]);
+
+        // Match `cond_v = cmp EQ (and(either_v, 0x7FFF_FFFF), 0)`.
+        let V::Inst(ci) = cond_v else { return None };
+        let Op::Cmp(pred::EQ, cl, cr) = self.insts[ci as usize].op else {
+            return None;
+        };
+        let masked_v = if self.int_k(cr) == Some((32, 0)) {
+            cl
+        } else if self.int_k(cl) == Some((32, 0)) {
+            cr
+        } else {
+            return None;
+        };
+        let V::Inst(mi) = masked_v else { return None };
+        let Op::Bin(Bin::And, ma, mb) = self.insts[mi as usize].op else {
+            return None;
+        };
+        let either_v = if self.int_k(mb) == Some((32, 0x7FFF_FFFF)) {
+            ma
+        } else if self.int_k(ma) == Some((32, 0x7FFF_FFFF)) {
+            mb
+        } else {
+            return None;
+        };
+
+        let is_fzero_const = |fv: V| -> bool {
+            matches!(
+                fv,
+                V::Const(k) if matches!(
+                    self.consts[k as usize].1,
+                    Const::Float(bits) if (bits & 0x7FFF_FFFF) == 0
+                )
+            )
+        };
+        let is_izero_or_sign_const = |iv: V| -> bool {
+            matches!(self.int_k(iv), Some((32, 0 | 0x8000_0000)))
+        };
+        let matches_i32_bits_of_f32 = |iv: V, fv: V| -> bool {
+            if let V::Const(fk) = fv
+                && let Const::Float(fb) = self.consts[fk as usize].1
+            {
+                return self.int_k(iv) == Some((32, u64::from(fb)));
+            }
+            matches!(
+                iv,
+                V::Inst(ii) if matches!(self.insts[ii as usize].op, Op::Cast(Cast::Bitcast, src) if src == fv)
+            )
+        };
+
+        let either_ok = if let V::Inst(ei) = either_v
+            && let Op::Bin(Bin::Or, x, y) = self.insts[ei as usize].op
+        {
+            (matches_i32_bits_of_f32(x, a) && matches_i32_bits_of_f32(y, b))
+                || (matches_i32_bits_of_f32(x, b) && matches_i32_bits_of_f32(y, a))
+        } else {
+            (is_fzero_const(b) && matches_i32_bits_of_f32(either_v, a))
+                || (is_fzero_const(a) && matches_i32_bits_of_f32(either_v, b))
+        };
+        if !either_ok {
+            return None;
+        }
+
+        // Verify `signed_v` evaluates to ±0.0 whenever `cond_v` holds (`a, b ∈ {+0.0, -0.0}`).
+        let signed_ok = is_fzero_const(signed_v)
+            || signed_v == a
+            || signed_v == b
+            || matches!(
+                signed_v,
+                V::Inst(si) if matches!(
+                    self.insts[si as usize].op,
+                    Op::Cast(Cast::Bitcast, sv) if matches!(
+                        sv,
+                        V::Inst(bi) if matches!(
+                            self.insts[bi as usize].op,
+                            Op::Bin(Bin::And | Bin::Or, x, y)
+                                if (matches_i32_bits_of_f32(x, a) && (matches_i32_bits_of_f32(y, b) || is_izero_or_sign_const(y)))
+                                    || (matches_i32_bits_of_f32(x, b) && (matches_i32_bits_of_f32(y, a) || is_izero_or_sign_const(y)))
+                                    || (is_izero_or_sign_const(x) && (matches_i32_bits_of_f32(y, a) || matches_i32_bits_of_f32(y, b)))
+                        )
+                    )
+                )
+            );
+        if !signed_ok {
+            return None;
+        }
+        Some((r, a, b))
+    }
+
+    /// Elides Wave32 `max_min` signed-zero fixup `select`s whenever post-fold
+    /// interval bounds prove at least one operand is strictly normal non-zero,
+    /// OR every live transitive user of the `select` is provably invariant to
+    /// `+0.0` vs `-0.0` (e.g. `FCmp`, `FAbs`, `Cos`, `Exp`, `Log`, `FpToSi`,
+    /// `FpToUi`, `FAdd`/`FSub` with a finite normal non-zero constant, or chains
+    /// of `FAdd`/`FSub`/`FMul`/`FMad`/`FMax`/`FMin`/`Saturate`/`Round`/`Sin`/
+    /// `Sqrt`/`Dot`/`Select`/`Phi` feeding such sinks). Never elides when any
+    /// user reads raw sign bits (`Bitcast`), divides (`Div`/`Rcp`/`Rsqrt`),
+    /// converts to f16 (`legacyF32ToF16`), takes `Frc`, or stores/samples.
+    fn trim_max_min_signed_zero_guard(&mut self) -> bool {
+        let n = self.insts.len();
+        if n == 0 {
+            return false;
+        }
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut term_used = vec![false; n];
+        for blk in &self.blocks {
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                term_used[c as usize] = true;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        users[src as usize].push(id);
+                    }
+                });
+            }
+        }
+        let is_finite_nonzero_fconst = |v: V| -> bool {
+            let V::Const(k) = v else { return false };
+            let Const::Float(bits) = self.consts[k as usize].1 else {
+                return false;
+            };
+            let exp = bits & 0x7F80_0000;
+            exp != 0 && exp != 0x7F80_0000
+        };
+        let min_pos = f64::from(f32::MIN_POSITIVE);
+        let range_nonzero = |v: V| -> bool {
+            self.f32_finite_range(v, 6)
+                .is_some_and(|(lo, hi)| lo >= min_pos || hi <= -min_pos)
+        };
+
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut changed = false;
+
+        for blk in &self.blocks {
+            for &sel_id in &blk.body {
+                let Some((r, a, b)) = self.match_max_min_zero_guard(sel_id) else {
+                    continue;
+                };
+                if term_used[sel_id as usize] {
+                    continue;
+                }
+                let mut can_elide = range_nonzero(a) || range_nonzero(b);
+                if !can_elide {
+                    // Bounded DFS over all transitive users of `sel_id`.
+                    let mut stack = vec![sel_id];
+                    let mut visited = HashSet::new();
+                    visited.insert(sel_id);
+                    let mut all_safe = true;
+                    while let Some(cur) = stack.pop() {
+                        if visited.len() > 64 {
+                            all_safe = false;
+                            break;
+                        }
+                        for &uid in &users[cur as usize] {
+                            if term_used[uid as usize] {
+                                all_safe = false;
+                                break;
+                            }
+                            let cur_v = V::Inst(cur);
+                            let action = match &self.insts[uid as usize].op {
+                                // Float comparisons treat +0.0 and -0.0 identically.
+                                Op::Cmp(p, _, _) if *p <= 15 => 0u8,
+                                // Float-to-int conversions map both +0.0 and -0.0 to 0.
+                                Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => 0,
+                                Op::Bin(Bin::Add | Bin::Sub, x, y)
+                                | Op::BinStrict(Bin::Add | Bin::Sub, x, y) => {
+                                    let other_nonzero = (*x == cur_v && is_finite_nonzero_fconst(*y))
+                                        || (*y == cur_v && is_finite_nonzero_fconst(*x));
+                                    if other_nonzero { 0 } else { 1 }
+                                }
+                                Op::Bin(Bin::Mul, _, _) | Op::BinStrict(Bin::Mul, _, _) => 1,
+                                Op::Select(c, _, _) if *c != cur_v => 1,
+                                Op::Phi(_) => 1,
+                                Op::Call(fid, args) => match self.funcs[*fid as usize].name.as_str() {
+                                    "dx.op.isSpecialFloat.f32" => 0,
+                                    "dx.op.unary.f32" if args.len() >= 2 => match self.int_k(args[0]) {
+                                        // FAbs, Cos, Exp, Log: bit-identical for +0.0 and -0.0.
+                                        Some((32, 6 | 12 | 21 | 23)) => 0,
+                                        // Saturate, Sin, Sqrt, Round_*: only sign of zero can differ.
+                                        Some((32, 7 | 13 | 24 | 26..=29)) => 1,
+                                        _ => 2,
+                                    },
+                                    "dx.op.binary.f32"
+                                        if args.len() >= 3
+                                            && matches!(self.int_k(args[0]), Some((32, 35 | 36))) =>
+                                    {
+                                        1
+                                    }
+                                    "dx.op.tertiary.f32"
+                                        if args.len() >= 4 && self.int_k(args[0]) == Some((32, 46)) =>
+                                    {
+                                        if args[3] != cur_v && is_finite_nonzero_fconst(args[3]) {
+                                            0
+                                        } else {
+                                            1
+                                        }
+                                    }
+                                    "dx.op.dot2.f32" | "dx.op.dot3.f32" | "dx.op.dot4.f32" => 1,
+                                    _ => 2,
+                                },
+                                _ => 2,
+                            };
+                            match action {
+                                0 => {} // Terminal safe sink
+                                1 => {
+                                    if visited.insert(uid) {
+                                        stack.push(uid);
+                                    }
+                                }
+                                _ => {
+                                    all_safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !all_safe {
+                            break;
+                        }
+                    }
+                    can_elide = all_safe;
+                }
+                if can_elide {
+                    repl[sel_id as usize] = Some(r);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut self.insts[id as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// True if every set bit in 32-bit mask `strong` is guaranteed set in `weak`
+    /// (`(strong & !weak) == 0`), proven syntactically.
+    fn u32_bits_subset(&self, strong: V, weak: V, depth: u32) -> bool {
+        if strong == weak {
+            return true;
+        }
+        if self.int_k(strong) == Some((32, 0)) || self.int_k(weak) == Some((32, 0xFFFF_FFFF)) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        if let V::Inst(si) = strong {
+            match self.insts[si as usize].op {
+                Op::Bin(Bin::And, a, b) => {
+                    if self.u32_bits_subset(a, weak, depth - 1)
+                        || self.u32_bits_subset(b, weak, depth - 1)
+                    {
+                        return true;
+                    }
+                }
+                Op::Select(_, t, f) => {
+                    if self.u32_bits_subset(t, weak, depth - 1)
+                        && self.u32_bits_subset(f, weak, depth - 1)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let V::Inst(wi) = weak
+            && let Op::Bin(Bin::Or, a, b) = self.insts[wi as usize].op
+        {
+            return self.u32_bits_subset(strong, a, depth - 1)
+                || self.u32_bits_subset(strong, b, depth - 1);
+        }
+        false
+    }
+
     /// True if boolean `strong` logically implies boolean `weak`
     /// (`strong == true => weak == true`), proven syntactically.
     fn cond_implies(&self, strong: V, weak: V, depth: u32) -> bool {
@@ -3059,6 +3369,39 @@ impl Module {
             return false;
         }
         let V::Inst(si) = strong else { return false };
+        // Lane-pair guard implication: `((w_strong & m) != 0) => ((w_weak & m) != 0)`
+        // whenever `w_strong` is a bitwise subset of `w_weak`.
+        if let V::Inst(wi) = weak
+            && let Op::Cmp(pred::NE, sa, sb) = self.insts[si as usize].op
+            && let Op::Cmp(pred::NE, wa, wb) = self.insts[wi as usize].op
+        {
+            let s_nz = if self.int_k(sb) == Some((32, 0)) {
+                Some(sa)
+            } else if self.int_k(sa) == Some((32, 0)) {
+                Some(sb)
+            } else {
+                None
+            };
+            let w_nz = if self.int_k(wb) == Some((32, 0)) {
+                Some(wa)
+            } else if self.int_k(wa) == Some((32, 0)) {
+                Some(wb)
+            } else {
+                None
+            };
+            if let (Some(V::Inst(smi)), Some(V::Inst(wmi))) = (s_nz, w_nz)
+                && let Op::Bin(Bin::And, s0, s1) = self.insts[smi as usize].op
+                && let Op::Bin(Bin::And, w0, w1) = self.insts[wmi as usize].op
+            {
+                let sub = (s1 == w1 && self.u32_bits_subset(s0, w0, 6))
+                    || (s1 == w0 && self.u32_bits_subset(s0, w1, 6))
+                    || (s0 == w1 && self.u32_bits_subset(s1, w0, 6))
+                    || (s0 == w0 && self.u32_bits_subset(s1, w1, 6));
+                if sub {
+                    return true;
+                }
+            }
+        }
         match self.insts[si as usize].op {
             Op::Bin(Bin::And, a, b) => {
                 self.cond_implies(a, weak, depth - 1) || self.cond_implies(b, weak, depth - 1)
@@ -3137,7 +3480,7 @@ impl Module {
             return false;
         }
 
-        let is_total_alu = |inst_id: u32| -> bool {
+        let is_total_alu_or_safe_tex = |inst_id: u32, uv: V| -> bool {
             match &self.insts[inst_id as usize].op {
                 Op::Bin(op, ..) | Op::BinStrict(op, ..) => {
                     !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
@@ -3147,9 +3490,112 @@ impl Module {
                 | Op::Cmp(..)
                 | Op::Select(..)
                 | Op::Extract(..) => true,
-                Op::Call(fid, _) => self.is_pure_alu_call(*fid),
+                Op::Call(fid, args) => {
+                    if self.is_pure_alu_call(*fid) {
+                        return true;
+                    }
+                    // Read-only hardware-bounds-checked texture ops already execute
+                    // unconditionally on inactive lanes; sinking a guard through
+                    // coordinate/LOD/cmp operands (NEVER the resource or sampler
+                    // handle!) is exact when every extract of the result is absorbed
+                    // under an equal or stronger guard.
+                    match self.funcs[*fid as usize].name.as_str() {
+                        "dx.op.sampleLevel.f32"
+                        | "dx.op.sampleCmpLevelZero.f32"
+                        | "dx.op.sampleGrad.f32" => {
+                            args.len() >= 3 && args[1] != uv && args[2] != uv
+                        }
+                        "dx.op.textureLoad.f32" | "dx.op.textureLoad.i32" => {
+                            args.len() >= 2 && args[1] != uv
+                        }
+                        _ => false,
+                    }
+                }
                 _ => false,
             }
+        };
+
+        // Helper: `waveActiveBallot(bit)` whose sole use is `extract(b, 0)` masked by
+        // `And(..., exec_word)` where `(exec_word & lane_mask) != 0` implies `g` (when
+        // `want_true`), so inactive lanes' `bit` is masked out to 0 and unobservable.
+        let ballot_masked_by_g = |ballot_id: u32, g: V, want_true: bool| -> bool {
+            if !want_true {
+                return false;
+            }
+            let Op::Call(fid, _) = &self.insts[ballot_id as usize].op else {
+                return false;
+            };
+            if self.funcs[*fid as usize].name != "dx.op.waveActiveBallot" {
+                return false;
+            }
+            if term_used[ballot_id as usize] || users[ballot_id as usize].is_empty() {
+                return false;
+            }
+            // Extract `g` as `cmp NE (And(g_word, lane_mask), 0)`.
+            let V::Inst(gi) = g else { return false };
+            let Op::Cmp(pred::NE, ga, gb) = self.insts[gi as usize].op else {
+                return false;
+            };
+            let g_nz = if self.int_k(gb) == Some((32, 0)) {
+                ga
+            } else if self.int_k(ga) == Some((32, 0)) {
+                gb
+            } else {
+                return false;
+            };
+            let V::Inst(gmi) = g_nz else { return false };
+            let Op::Bin(Bin::And, gm0, gm1) = self.insts[gmi as usize].op else {
+                return false;
+            };
+            let is_lane_bit_mask = |v: V| -> bool {
+                let V::Inst(id) = v else { return false };
+                let Op::Bin(Bin::Shl, one, lane) = self.insts[id as usize].op else {
+                    return false;
+                };
+                if self.int_k(one) != Some((32, 1)) {
+                    return false;
+                }
+                matches!(
+                    lane,
+                    V::Inst(li) if matches!(
+                        &self.insts[li as usize].op,
+                        Op::Call(lf, _) if self.funcs[*lf as usize].name == "dx.op.waveGetLaneIndex"
+                    )
+                )
+            };
+            let g_exec_word = if is_lane_bit_mask(gm1) {
+                gm0
+            } else if is_lane_bit_mask(gm0) {
+                gm1
+            } else {
+                return false;
+            };
+            // Every user of `ballot_id` must be `Extract(_, 0)`, and every user of that
+            // extract must be `Bin(And, extract, mask)` where `mask` is a bitwise subset
+            // of `g_exec_word` (the EXEC word inside `g`).
+            users[ballot_id as usize].iter().all(|&ex_id| {
+                if term_used[ex_id as usize] || users[ex_id as usize].is_empty() {
+                    return false;
+                }
+                if !matches!(self.insts[ex_id as usize].op, Op::Extract(_, 0)) {
+                    return false;
+                }
+                let ex_v = V::Inst(ex_id);
+                users[ex_id as usize].iter().all(|&and_id| {
+                    if let Op::Bin(Bin::And, aa, ab) = self.insts[and_id as usize].op {
+                        let other = if aa == ex_v {
+                            ab
+                        } else if ab == ex_v {
+                            aa
+                        } else {
+                            return false;
+                        };
+                        self.u32_bits_subset(other, g_exec_word, 6)
+                    } else {
+                        false
+                    }
+                })
+            })
         };
 
         let all_uses_absorbed = |start: u32, g: V, want_true: bool| -> bool {
@@ -3176,11 +3622,14 @@ impl Module {
                             continue;
                         }
                     }
-                    if !is_total_alu(usr) {
+                    if ballot_masked_by_g(usr, g, want_true) {
+                        continue;
+                    }
+                    if !is_total_alu_or_safe_tex(usr, uv) {
                         return false;
                     }
                     if !visited.contains(&usr) {
-                        if visited.len() >= 64 {
+                        if visited.len() >= 128 {
                             return false;
                         }
                         visited.push(usr);
@@ -6540,5 +6989,99 @@ mod tests {
             .count();
         crate::emit::set_host_max_wave(prev);
         assert_eq!(rfl_left, 2, "deep SRV chain must fold while tid and UAV readFirst must remain");
+    }
+
+    #[test]
+    fn trim_max_min_zero_guard_elides_safe_sinks_and_preserves_sensitive_users() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let b = s.entry;
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let (k0, k4, k8, k12, k16, k20) = (
+            s.m.i32(0),
+            s.m.i32(4),
+            s.m.i32(8),
+            s.m.i32(12),
+            s.m.i32(16),
+            s.m.i32(20),
+        );
+        let mask1 = s.m.i8(1);
+        let iu = s.m.undef(i32t);
+        let uav = s.root_uav_handle(0);
+
+        // Load distinct runtime floats so CSE does not merge independent test cases.
+        let load_f = |s: &mut crate::emit::shader::Shader, off: u32| -> V {
+            let ko = s.m.i32(off);
+            let l = s.op(b, "rawBufferLoad.f32", super::Attr::ReadOnly, s.t.res_ret, 139, &[uav, ko, iu, mask1, k4]);
+            s.m.extract(b, l, 0)
+        };
+        let x1 = load_f(&mut s, 0);
+        let x2 = load_f(&mut s, 4);
+        let y2 = load_f(&mut s, 8);
+        let x3 = load_f(&mut s, 12);
+        let x4 = load_f(&mut s, 16);
+        let y4 = load_f(&mut s, 20);
+        let x5 = load_f(&mut s, 24);
+
+        let emit_max_guard = |s: &mut crate::emit::shader::Shader, a: V, bv: V| -> V {
+            let r = s.op(b, "binary.f32", super::Attr::ReadNone, f32t, 35, &[a, bv]);
+            let ia = s.m.cast(b, super::Cast::Bitcast, a, i32t);
+            let ib = s.m.cast(b, super::Cast::Bitcast, bv, i32t);
+            let either = s.m.bin(b, super::Bin::Or, ia, ib);
+            let mag = s.m.i32(0x7FFF_FFFF);
+            let m = s.m.bin(b, super::Bin::And, either, mag);
+            let zeros = s.m.cmp(b, super::pred::EQ, m, k0);
+            let sign = s.m.bin(b, super::Bin::And, ia, ib);
+            let signed = s.m.cast(b, super::Cast::Bitcast, sign, f32t);
+            s.m.select(b, zeros, signed, r)
+        };
+
+        let fzero = s.m.f32(0.0f32.to_bits());
+        let fone = s.m.f32(1.0f32.to_bits());
+
+        // Case 1 (ELIDE): max(x1, 0.0) -> + 1.0 -> store (finite non-zero Add makes sign of zero unobservable).
+        let g1 = emit_max_guard(&mut s, x1, fzero);
+        let o1 = s.m.bin(b, super::Bin::Add, g1, fone);
+        let o1i = s.m.cast(b, super::Cast::Bitcast, o1, i32t);
+
+        // Case 2 (ELIDE): max(x2, y2) -> * y2 -> FCmp OGT 0.5 -> select(4, 0) (FCmp is sign-of-zero-insensitive).
+        let g2 = emit_max_guard(&mut s, x2, y2);
+        let p2 = s.m.bin(b, super::Bin::Mul, g2, y2);
+        let fhalf = s.m.f32(0.5f32.to_bits());
+        let c2 = s.m.cmp(b, super::pred::OGT, p2, fhalf);
+        let o2i = s.m.select(b, c2, k4, k0);
+
+        // Case 3 (KEEP): max(x3, 0.0) -> raw Bitcast -> store (sign bit directly observed!).
+        let g3 = emit_max_guard(&mut s, x3, fzero);
+        let o3i = s.m.cast(b, super::Cast::Bitcast, g3, i32t);
+
+        // Case 4 (KEEP): max(x4, y4) -> Rcp (1/+0 = +Inf vs 1/-0 = -Inf!).
+        let g4 = emit_max_guard(&mut s, x4, y4);
+        let rcp4 = s.op(b, "unary.f32", super::Attr::ReadNone, f32t, 15, &[g4]);
+        let o4i = s.m.cast(b, super::Cast::Bitcast, rcp4, i32t);
+
+        // Case 5 (KEEP): max(x5, 0.0) -> legacyF32ToF16 (preserves -0.0 into f16 sign bit!).
+        let g5 = emit_max_guard(&mut s, x5, fzero);
+        let o5i = s.op(b, "legacyF32ToF16", super::Attr::ReadNone, i32t, 130, &[g5]);
+
+        let void = s.t.void;
+        for (off, val) in [(k8, o1i), (k12, o2i), (k16, o3i), (k20, o4i)] {
+            s.op(b, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, off, iu, val, iu, iu, iu, mask1, k4]);
+        }
+        let k28 = s.m.i32(28);
+        s.op(b, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k28, iu, o5i, iu, iu, iu, mask1, k4]);
+        s.m.terminate(b, super::Term::Ret);
+        s.m.optimise(ALL);
+
+        // Count remaining float selects (the 3 sensitive guards g3/g4/g5 must remain, g1/g2 must vanish).
+        let f_selects = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(s.m.insts[id as usize].op, super::Op::Select(_, _, _))
+                    && matches!(s.m.types[s.m.insts[id as usize].ty.0 as usize], super::TypeDef::Float)
+            })
+            .count();
+        assert_eq!(f_selects, 3, "g1 and g2 must be elided; g3 (bitcast), g4 (rcp), g5 (f16) must remain");
     }
 }

@@ -419,6 +419,334 @@ struct Lower<'a> {
     whole_blocks_cache: OnceCell<Option<Vec<bool>>>,
     /// Memoized lane-uniformity check for descriptor `Source` DAG nodes.
     uniform_src_memo: RefCell<HashMap<*const Source, bool>>,
+    /// Dynamic `setMeshOutputCounts` plan for RDNA2 `GS_ALLOC_REQ` mesh shaders.
+    mesh_dyn_alloc: Option<MeshDynAllocPlan>,
+}
+
+/// Plan for emitting dynamic `dx.op.setMeshOutputCounts(v_dyn, p_dyn)` from a
+/// mesh shader's console `GS_ALLOC_REQ` (`s_sendmsg(9)`) template in group-uniform
+/// control flow dominating every vertex/primitive/index export.
+struct MeshDynAllocPlan {
+    /// Post-dominating, loop-free block `idom[alloc_blk]` dominating all exports.
+    parent: usize,
+    /// Instruction index in `parent` right before the single-lane `v_cmpx_eq_u32`.
+    insert_before: usize,
+    /// Group-uniform console SSA vertex & primitive counts (raw SGPR inputs).
+    real_v: Value,
+    real_p: Value,
+    /// Console's original declared maxima (for exact invalid-range checking).
+    orig_max_v: u32,
+    orig_max_p: u32,
+    /// True when the epilogue (`ab + 2` -> `ab + 3`) provably guards `exp prim` by
+    /// `flat < real_p && !invalid` for every lane `0..p_dyn-1`, making both the
+    /// prologue `emitIndices(flat, 0, 0, 0)` and redundant inner `flat < p_dyn`
+    /// guards unnecessary when `mesh.max_primitives == orig_max_p`.
+    prim_tail_guarded: Option<usize>,
+    /// Verified vertex-export block `ab + 5` whose predecessor `ab + 4` already
+    /// guards entry by `flat < real_v && !invalid`, avoiding redundant inner
+    /// `flat < v_dyn` guards on every `storeVertexOutput` when `mesh.max_vertices == orig_max_v`.
+    vert_tail_guarded: Option<usize>,
+    /// Verified invalid-only RDNA2 NGG dummy export block `ab + 1` (`vcc == 0` path
+    /// after `GS_ALLOC_REQ`), skipped when `setMeshOutputCounts(0, 0)` handles invalid meshlets.
+    dummy_invalid_blk: Option<usize>,
+    /// Lowered clamped dynamic vertex/primitive counts (populated at `parent`).
+    v_dyn: Option<V>,
+    p_dyn: Option<V>,
+}
+
+/// Detects the standard RDNA2 mesh-shader `GS_ALLOC_REQ` epilogue pattern and
+/// verifies every DXIL validator invariant (post-dominates entry, loop-free,
+/// all-lane uniform, dominates all exports, SGPR counts) so dynamic
+/// `setMeshOutputCounts(v_dyn, p_dyn)` can safely replace static `(max_v, max_p)`.
+fn detect_mesh_dyn_alloc(
+    p: &Program,
+    st: &Structured,
+    idom: &[usize],
+    threads: u32,
+    orig_max_v: u32,
+    orig_max_p: u32,
+) -> Option<MeshDynAllocPlan> {
+    if orig_max_v > threads || orig_max_p > threads {
+        return None;
+    }
+    let n = p.blocks.len();
+    let dominates = |a: usize, mut b: usize| -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            if b >= n || idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        }
+    };
+
+    // 1. Exactly one `s_sendmsg(GS_ALLOC_REQ)` block `ab`.
+    let mut alloc_blks = Vec::new();
+    let mut def_map: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut export_blks = Vec::new();
+    for (bi, blk) in p.blocks.iter().enumerate() {
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                def_map.insert(w, (bi, ii));
+            }
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                alloc_blks.push(bi);
+            }
+            if matches!(inst.fields, Fields::Exp { .. }) {
+                export_blks.push(bi);
+            }
+        }
+    }
+    if alloc_blks.len() != 1 || export_blks.is_empty() {
+        return None;
+    }
+    let ab = alloc_blks[0];
+    let parent = *idom.get(ab)?;
+    if parent == ab || parent >= n {
+        return None;
+    }
+
+    // 2. `parent` must be reached by all lanes uniformly (no divergent region).
+    let all = all_lane_blocks(st)?;
+    if !all.get(parent).copied().unwrap_or(false) {
+        return None;
+    }
+
+    // 3. `parent` must post-dominate entry (no path from blk 0 to End/Indirect skips `parent`).
+    if parent != 0 {
+        let mut seen = vec![false; n];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(u) = stack.pop() {
+            match p.blocks[u].exit {
+                Exit::End | Exit::Indirect => return None,
+                Exit::Jump(t) => {
+                    if t != parent && !seen[t] {
+                        seen[t] = true;
+                        stack.push(t);
+                    }
+                }
+                Exit::Branch { taken, not_taken } => {
+                    for t in [taken, not_taken] {
+                        if t != parent && !seen[t] {
+                            seen[t] = true;
+                            stack.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `parent` must not be inside any cycle (executed at most once per threadgroup).
+    {
+        let mut seen = vec![false; n];
+        let mut stack = Vec::new();
+        match p.blocks[parent].exit {
+            Exit::Jump(t) => stack.push(t),
+            Exit::Branch { taken, not_taken } => {
+                stack.push(taken);
+                stack.push(not_taken);
+            }
+            Exit::End | Exit::Indirect => {}
+        }
+        while let Some(u) = stack.pop() {
+            if u == parent {
+                return None;
+            }
+            if !seen[u] {
+                seen[u] = true;
+                match p.blocks[u].exit {
+                    Exit::Jump(t) => stack.push(t),
+                    Exit::Branch { taken, not_taken } => {
+                        stack.push(taken);
+                        stack.push(not_taken);
+                    }
+                    Exit::End | Exit::Indirect => {}
+                }
+            }
+        }
+    }
+
+    // 5. Every export must be strictly dominated by `parent` (and none in `parent`).
+    if !export_blks.iter().all(|&eb| eb != parent && dominates(parent, eb)) {
+        return None;
+    }
+
+    // 6. Match the 6-instruction `GS_ALLOC_REQ` block:
+    //    `s_lshl_b32 _, p_val, 12` ; `s_andn2_b64 _, exec, inv` ; `s_or_b32 _, shifted_p, v_val`
+    //    `s_mov_b32 m0, packed` ; `s_sendmsg(9)` ; `s_cbranch_vccnz`
+    let ainsts = &p.blocks[ab].insts;
+    if ainsts.len() != 6
+        || ainsts[0].name() != "s_lshl_b32"
+        || !matches!(&ainsts[0].fields, Fields::Sop { src, .. } if matches!(src.get(1), Some(Operand::Const(140))))
+        || ainsts[1].name() != "s_andn2_b64"
+        || ainsts[2].name() != "s_or_b32"
+        || ainsts[3].name() != "s_mov_b32"
+        || ainsts[4].name() != "s_sendmsg"
+        || ainsts[5].name() != "s_cbranch_vccnz"
+    {
+        return None;
+    }
+    let p_val = ainsts[0].reads.first()?.1;
+    let shifted_p = ainsts[0].writes.first()?.1;
+    let v_val = ainsts[2].reads.iter().find(|&&(_, rv)| rv != shifted_p)?.1;
+    let packed = ainsts[2].writes.first()?.1;
+    let m0_in = ainsts[3].reads.first()?.1;
+    let m0_w = ainsts[3].write(Reg::S(crate::ir::M0))?;
+    if m0_in != packed || ainsts[4].read(Reg::S(crate::ir::M0)) != Some(m0_w) {
+        return None;
+    }
+    let ab_inv_lo = match &ainsts[1].fields {
+        Fields::Sop { src, .. } => match src.get(1) {
+            Some(Operand::Scalar { code, .. }) => ainsts[1].read(Reg::S(*code))?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    // 7. `parent` must end with `v_cmpx_eq_u32` + `s_cbranch_execz` and be unguarded there.
+    let pinsts = &p.blocks[parent].insts;
+    if pinsts.len() < 2
+        || pinsts[pinsts.len() - 2].name() != "v_cmpx_eq_u32"
+        || pinsts[pinsts.len() - 1].name() != "s_cbranch_execz"
+    {
+        return None;
+    }
+    let insert_before = pinsts.len() - 2;
+    if st.guards[parent].get(insert_before).copied().flatten().is_some() {
+        return None;
+    }
+
+    // 8. Trace `v_val` and `p_val` through `v_readfirstlane_b32(v_cndmask_b32(real_sgpr, 1, ab_inv_lo))`
+    //    defined inside `parent` strictly before `insert_before`.
+    let extract_real_sgpr = |val: Value| -> Option<Value> {
+        let &(rb, ri) = def_map.get(&val)?;
+        if rb != parent || ri >= insert_before {
+            return None;
+        }
+        let rfl = &p.blocks[rb].insts[ri];
+        if rfl.name() != "v_readfirstlane_b32" {
+            return None;
+        }
+        let &(cb, ci) = def_map.get(&rfl.reads.first()?.1)?;
+        if cb != parent || ci >= ri {
+            return None;
+        }
+        let cnd = &p.blocks[cb].insts[ci];
+        if cnd.name() != "v_cndmask_b32" {
+            return None;
+        }
+        let Fields::Valu(cv) = &cnd.fields else {
+            return None;
+        };
+        if !matches!(cv.src.get(1), Some(Operand::Const(129))) {
+            return None;
+        }
+        let mask_code = match cv.src.get(2) {
+            Some(Operand::Scalar { code, .. }) => *code,
+            _ => return None,
+        };
+        if cnd.read(Reg::S(mask_code)) != Some(ab_inv_lo) {
+            return None;
+        }
+        let real_code = match cv.src.first() {
+            Some(Operand::Scalar { code, .. }) => *code,
+            _ => return None,
+        };
+        let real_val = cnd.read(Reg::S(real_code))?;
+        if let Some(&(db, di)) = def_map.get(&real_val) {
+            if db == parent && di >= insert_before {
+                return None;
+            }
+            if !dominates(db, parent) {
+                return None;
+            }
+        }
+        Some(real_val)
+    };
+
+    let real_v = extract_real_sgpr(v_val)?;
+    let real_p = extract_real_sgpr(p_val)?;
+
+    // 9. Verify the RDNA2 NGG invalid-only dummy export block (`ab + 1`):
+    //    `ab` ends with `s_andn2_b64 vcc, exec, invalid` + `s_cbranch_vccnz taken=ab+2, not_taken=ab+1`,
+    //    so `ab + 1` runs ONLY when `invalid` is true (`v_dyn == 0, p_dyn == 0`).
+    let dummy_invalid_blk = (ab + 2 < n
+        && idom[ab + 1] == ab
+        && p.blocks[ab + 1].preds == [ab]
+        && matches!(p.blocks[ab].exit, Exit::Branch { taken, not_taken } if taken == ab + 2 && not_taken == ab + 1)
+        && matches!(p.blocks[ab + 1].exit, Exit::Jump(t) if t == ab + 2))
+    .then_some(ab + 1);
+
+    // Helper: verifies `blk_check` checks `v_cmp_gt_u32(cnt_val, V(0))` ANDed with
+    // `s_xor_b64(invalid_mask, -1)` (valid mask) via `s_and_saveexec_b64` + `s_cbranch_execz`
+    // before entering `blk_exp`.
+    let valid_mask_lo = p.blocks[parent].insts.iter().find_map(|inst| {
+        if inst.name() == "s_xor_b64"
+            && matches!(&inst.fields, Fields::Sop { src, .. } if matches!(src.get(1), Some(Operand::Const(193))))
+            && inst.reads.iter().any(|&(_, rv)| rv == ab_inv_lo)
+        {
+            inst.writes.first().map(|w| w.1)
+        } else {
+            None
+        }
+    });
+    let check_tail_guard = |blk_check: usize, blk_exp: usize, cnt_val: Value| -> bool {
+        let Some(vm_lo) = valid_mask_lo else {
+            return false;
+        };
+        if blk_exp >= n || p.blocks[blk_exp].preds != [blk_check] {
+            return false;
+        }
+        let cinsts = &p.blocks[blk_check].insts;
+        let has_cmp = cinsts.iter().any(|inst| {
+            inst.name() == "v_cmp_gt_u32" && inst.reads.iter().any(|&(_, rv)| rv == cnt_val)
+        });
+        let has_valid_and = cinsts.iter().any(|inst| {
+            inst.name() == "s_and_b64" && inst.reads.iter().any(|&(_, rv)| rv == vm_lo)
+        });
+        let has_saveexec = cinsts.iter().any(|inst| inst.name() == "s_and_saveexec_b64");
+        let has_execz = cinsts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
+        let enters_not_taken = matches!(
+            p.blocks[blk_check].exit,
+            Exit::Branch { not_taken, .. } if not_taken == blk_exp
+        );
+        has_cmp && has_valid_and && has_saveexec && has_execz && enters_not_taken
+    };
+
+    // 10. Verify primitive-export tail (`ab + 2` -> `ab + 3`) and vertex-export tail (`ab + 4` -> `ab + 5`).
+    let prim_tail_guarded = (ab + 4 < n
+        && check_tail_guard(ab + 2, ab + 3, real_p)
+        && matches!(p.blocks[ab + 3].exit, Exit::Jump(t) if t == ab + 4)
+        && p.blocks[ab + 3].insts.iter().enumerate().any(|(ii, inst)| {
+            matches!(inst.fields, Fields::Exp { target: 20, .. })
+                && st.guards[ab + 3].get(ii).copied().flatten().is_none()
+        }))
+    .then_some(ab + 3);
+
+    let vert_tail_guarded = (ab + 6 < n
+        && check_tail_guard(ab + 4, ab + 5, real_v)
+        && matches!(p.blocks[ab + 5].exit, Exit::Jump(t) if t == ab + 6))
+    .then_some(ab + 5);
+
+    Some(MeshDynAllocPlan {
+        parent,
+        insert_before,
+        real_v,
+        real_p,
+        orig_max_v,
+        orig_max_p,
+        prim_tail_guarded,
+        vert_tail_guarded,
+        dummy_invalid_blk,
+        v_dyn: None,
+        p_dyn: None,
+    })
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1691,6 +2019,11 @@ impl<'a> Lower<'a> {
         let uses = super::typed_int::ValueUseIndex::build(p);
         let half16_places =
             super::typed_int::collect_half16_table_places(x.native, p, x.res, &scalar, &uses);
+        let mesh_dyn_alloc = if let StageIo::Ms(ms) = &x.native.io {
+            detect_mesh_dyn_alloc(p, x.st, &idom, ms.threads, ms.max_vertices, ms.max_primitives)
+        } else {
+            None
+        };
         Lower {
             s,
             x,
@@ -1859,6 +2192,7 @@ impl<'a> Lower<'a> {
             half16_places,
             whole_blocks_cache: OnceCell::new(),
             uniform_src_memo: RefCell::new(HashMap::new()),
+            mesh_dyn_alloc,
         }
     }
 
@@ -2672,6 +3006,15 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if self
+                    .mesh_dyn_alloc
+                    .as_ref()
+                    .is_some_and(|plan| plan.parent == b && plan.insert_before == i)
+                {
+                    let off = p.blocks[b].insts[i].machine.offset;
+                    self.emit_mesh_dyn_alloc()
+                        .map_err(|w| unsupported(off, w))?;
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -3999,6 +4342,84 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// True if `v` can never evaluate to `+0.0` or `-0.0` (even under FTZ).
+    fn cannot_be_zero_f32(&self, v: V, depth: u8) -> bool {
+        if let Some(bits) = self.s.m.float_bits(v) {
+            // Non-zero exponent: normal non-zero, ±Inf, or NaN (never ±0.0 or FTZ subnormal).
+            return (bits & 0x7F80_0000) != 0;
+        }
+        if self.has_lower_bound_ex(v, false, true, depth) {
+            return true;
+        }
+        if let Some((lo, hi)) = self.s.m.f32_finite_range(v, depth) {
+            let min_pos = f64::from(f32::MIN_POSITIVE);
+            if lo >= min_pos || hi <= -min_pos {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if `v` can never evaluate to `-0.0` (bit pattern `0x8000_0000`,
+    /// including negative subnormals flushed to `-0.0` under FTZ).
+    fn cannot_be_neg_zero_f32(&self, v: V, depth: u8) -> bool {
+        if let Some(bits) = self.s.m.float_bits(v) {
+            return (bits & 0x8000_0000) == 0 || (bits & 0x7F80_0000) != 0;
+        }
+        if self.cannot_be_zero_f32(v, depth) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(id) = v else { return false };
+        let op = self.s.m.insts()[id as usize].op.clone();
+        match op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
+            Op::Cast(Cast::Bitcast, src) => {
+                let V::Inst(sid) = src else { return false };
+                if let Op::Cast(Cast::Bitcast, orig) = self.s.m.insts()[sid as usize].op {
+                    self.cannot_be_neg_zero_f32(orig, depth - 1)
+                } else {
+                    false
+                }
+            }
+            Op::Select(_, t, f) => {
+                self.cannot_be_neg_zero_f32(t, depth - 1)
+                    && self.cannot_be_neg_zero_f32(f, depth - 1)
+            }
+            Op::Call(fid, args) => {
+                let fname = self.s.m.funcs()[fid as usize].name.as_str();
+                if fname == "dx.op.unary.f32" && args.len() >= 2 {
+                    match self.s.m.int_value(args[0]) {
+                        // FAbs (clears sign bit), Exp (2^x never -0.0), Rsqrt (rsqrt(-0.0) = -Inf).
+                        Some(6 | 21 | 25) => true,
+                        // Sqrt(-0.0) = -0.0, otherwise non-negative or NaN.
+                        Some(24) => self.cannot_be_neg_zero_f32(args[1], depth - 1),
+                        _ => false,
+                    }
+                } else if fname == "dx.op.binary.f32" && args.len() >= 3 {
+                    match self.s.m.int_value(args[0]) {
+                        Some(35) => {
+                            (self.cannot_be_neg_zero_f32(args[1], depth - 1)
+                                && self.cannot_be_neg_zero_f32(args[2], depth - 1))
+                                || self.has_lower_bound_ex(args[1], false, true, depth - 1)
+                                || self.has_lower_bound_ex(args[2], false, true, depth - 1)
+                        }
+                        Some(36) => {
+                            self.cannot_be_neg_zero_f32(args[1], depth - 1)
+                                && self.cannot_be_neg_zero_f32(args[2], depth - 1)
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero. On AMD RDNA
@@ -4010,6 +4431,15 @@ impl<'a> Lower<'a> {
         }
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         if host_max_wave() >= 64 {
+            return r;
+        }
+        // The ±0 ordering difference only arises when `{a, b} = {+0.0, -0.0}`.
+        // Elide the 7-instruction fixup whenever at least one operand is
+        // provably non-zero, or neither operand can be `-0.0`.
+        if self.cannot_be_zero_f32(a, 6)
+            || self.cannot_be_zero_f32(b, 6)
+            || (self.cannot_be_neg_zero_f32(a, 6) && self.cannot_be_neg_zero_f32(b, 6))
+        {
             return r;
         }
         let c = self.cur;
@@ -4550,7 +4980,16 @@ impl<'a> Lower<'a> {
         // On AMD RDNA (`wave64 target`), 32-bit DXIL `Frc` compiles directly to
         // `v_fract_f32`, which natively clamps tiny negatives to `0x3F7F_FFFF`
         // (16-bit `v_fract_f16` runs widened in f32 and keeps its f16 clamp).
-        if host_max_wave() >= 64 && threshold == 1.0 {
+        if threshold == 1.0
+            && (host_max_wave() >= 64
+                || self.is_strictly_nonneg_f32(a, 6)
+                || self.has_lower_bound(a, true)
+                || self
+                    .s
+                    .m
+                    .f32_finite_range(a, 6)
+                    .is_some_and(|(lo, _)| lo >= 0.0))
+        {
             return r;
         }
         let c = self.cur;
@@ -5966,6 +6405,12 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // When dynamic `setMeshOutputCounts` is planned for `idom[GS_ALLOC_REQ]`,
+        // defer `setMeshOutputCounts` (and optional fallback culling) to `parent`
+        // where the meshlet's exact `(real_v, real_p)` counts are known.
+        if self.mesh_dyn_alloc.is_some() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5999,6 +6444,83 @@ impl<'a> Lower<'a> {
                 void,
                 169,
                 &[index, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+        }
+        Ok(())
+    }
+
+    /// Emits dynamic `dx.op.setMeshOutputCounts(v_dyn, p_dyn)` inside the
+    /// verified post-dominating, loop-free, all-lane-uniform `parent` block
+    /// right before the single-lane `GS_ALLOC_REQ` branch, mapping invalid or
+    /// culled meshlets (`v == 0 || p == 0 || v > orig_max || p > orig_max`) to
+    /// `(0, 0)` and valid meshlets to `(min(v, max_v), min(p, max_p))`.
+    fn emit_mesh_dyn_alloc(&mut self) -> Result<(), Why> {
+        let Some(mesh) = self.s.mesh else {
+            return Ok(());
+        };
+        let (real_v, real_p, orig_max_v, orig_max_p, skip_cull_prologue) = {
+            let plan = self.mesh_dyn_alloc.as_ref().expect("mesh_dyn_alloc");
+            (
+                plan.real_v,
+                plan.real_p,
+                plan.orig_max_v,
+                plan.orig_max_p,
+                plan.prim_tail_guarded.is_some(),
+            )
+        };
+        let rv = self.i32_of(real_v)?;
+        let rp = self.i32_of(real_p)?;
+        let c = self.cur;
+        let z = self.s.m.i32(0);
+        let k_orig_v = self.s.m.i32(orig_max_v);
+        let k_orig_p = self.s.m.i32(orig_max_p);
+
+        let v_zero = self.s.m.cmp(c, pred::EQ, rv, z);
+        let p_zero = self.s.m.cmp(c, pred::EQ, rp, z);
+        let v_over = self.s.m.cmp(c, pred::IUGT, rv, k_orig_v);
+        let p_over = self.s.m.cmp(c, pred::IUGT, rp, k_orig_p);
+        let bad0 = self.s.m.bin(c, Bin::Or, v_zero, p_zero);
+        let bad1 = self.s.m.bin(c, Bin::Or, v_over, p_over);
+        let invalid = self.s.m.bin(c, Bin::Or, bad0, bad1);
+
+        let rv_clamped = if mesh.max_vertices < orig_max_v {
+            let km = self.s.m.i32(mesh.max_vertices);
+            let over = self.s.m.cmp(c, pred::IUGT, rv, km);
+            self.s.m.select(c, over, km, rv)
+        } else {
+            rv
+        };
+        let rp_clamped = if mesh.max_primitives < orig_max_p {
+            let km = self.s.m.i32(mesh.max_primitives);
+            let over = self.s.m.cmp(c, pred::IUGT, rp, km);
+            self.s.m.select(c, over, km, rp)
+        } else {
+            rp
+        };
+
+        let v_dyn = self.s.m.select(c, invalid, z, rv_clamped);
+        let p_dyn = self.s.m.select(c, invalid, z, rp_clamped);
+        let void = self.s.t.void;
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v_dyn, p_dyn]);
+
+        if let Some(plan) = self.mesh_dyn_alloc.as_mut() {
+            plan.v_dyn = Some(v_dyn);
+            plan.p_dyn = Some(p_dyn);
+        }
+
+        if !skip_cull_prologue {
+            let flat = self.mesh_thread();
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p_dyn);
+            let at = self.begin_guarded(Some(in_bounds));
+            self.s.op(
+                self.cur,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[flat, z, z, z],
             );
             self.end_guarded(at, &[]);
         }
@@ -13493,6 +14015,16 @@ impl<'a> Lower<'a> {
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
+        if mesh
+            && self
+                .mesh_dyn_alloc
+                .as_ref()
+                .is_some_and(|p| p.dummy_invalid_blk == Some(b))
+        {
+            // Invalid-only RDNA2 NGG dummy export (`exp pos(none)` + `exp prim(0x8000_0000)`):
+            // `setMeshOutputCounts(0, 0)` already culls the meshlet cleanly with zero exports.
+            return Ok(());
+        }
         let c = self.cur;
         if let Some(g) = guard
             && !mesh
@@ -13506,7 +14038,7 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
-            return self.emit_indices(e, guard);
+            return self.emit_indices(b, e, guard);
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -13639,25 +14171,51 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
+            let already_tail_guarded = self.mesh_dyn_alloc.as_ref().is_some_and(|p| {
                 if primitive {
-                    m.max_primitives
+                    p.prim_tail_guarded == Some(b)
+                        && self.s.mesh.is_some_and(|m| m.max_primitives == p.orig_max_p)
                 } else {
-                    m.max_vertices
+                    p.vert_tail_guarded == Some(b)
+                        && self.s.mesh.is_some_and(|m| m.max_vertices == p.orig_max_v)
                 }
+            });
+            let dyn_lim = if already_tail_guarded {
+                None
             } else {
-                0
+                self.mesh_dyn_alloc
+                    .as_ref()
+                    .and_then(|p| if primitive { p.p_dyn } else { p.v_dyn })
             };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            let mesh_guard = if let Some(lim) = dyn_lim {
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
                     None => Some(in_bounds),
                 }
-            } else {
+            } else if already_tail_guarded {
                 guard
+            } else {
+                let limit = if let Some(m) = self.s.mesh {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                } else {
+                    0
+                };
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
+                }
             };
             self.begin_guarded(mesh_guard)
         } else {
@@ -13721,11 +14279,23 @@ impl<'a> Lower<'a> {
 
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
-    fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+    fn emit_indices(&mut self, b: usize, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let prim_already_guarded = self.mesh_dyn_alloc.as_ref().is_some_and(|p| {
+            p.prim_tail_guarded == Some(b)
+                && self.s.mesh.is_some_and(|m| m.max_primitives == p.orig_max_p)
+        });
+        let guard = if prim_already_guarded {
+            guard
+        } else if let Some(p_dyn) = self.mesh_dyn_alloc.as_ref().and_then(|p| p.p_dyn) {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p_dyn);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -13744,20 +14314,25 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
-        // A primitive that names a vertex past the declared count, or one
+        // A primitive that names a vertex past the declared (or dynamic) count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        let written_v: Option<V> = if let Some(v_dyn) = self.mesh_dyn_alloc.as_ref().and_then(|p| p.v_dyn) {
+            Some(v_dyn)
+        } else {
+            self.s.mesh.map(|m| {
+                let n = m
+                    .max_vertices
+                    .min(self.s.threads.map_or(u32::MAX, |t| t[0]));
+                self.s.m.i32(n)
+            })
+        };
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x3FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let n = self.s.m.i32(n);
+            if let Some(n) = written_v {
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
