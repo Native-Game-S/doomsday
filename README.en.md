@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.9`)**: installable; 3D free roam and driving work. Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.10`)**: installable; 3D free roam and driving work; includes five targeted native keyboard/mouse fixes. Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
@@ -22,9 +22,22 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.9`)
+## Release Notes (`0.0.10`)
 
-### doomsday 0.0.9 Update (General Performance Optimization R2: CPU/Render & Wave32 Gains, Non-ReBAR VRAM Optimization, First-Run Shader Compile Stability)
+### doomsday 0.0.10 Update (Native Keyboard & Mouse Fixes: Safehouse Esc Conflict, Lockpick & Car Hotwire Hold-to-Rise / Release-to-Fall, Incoming-Call Input Lockout, TAB Weapon Wheel Cursor)
+
+- **Fixed Safehouse Hold-`Esc` TV Quit Accidentally Triggering Rest**:
+  - Refined `Esc` / `Backspace` hold timing and context-transition latching: once turning off the TV transitions the screen to a new prompt (such as Rest), you must release the key before the next prompt activates, while short-tapping `Esc` continues to open/close the Pause menu and cancel UI cleanly.
+- **Added Native Keyboard & Mouse Support for Lockpick & Car Hotwire / Ignition**:
+  - Uses one unified, intuitive **Hold to Rise / Release to Fall** gauge: hold Left Mouse Button (or `Space` / `Enter`) to raise progress and release to let it fall, alternating hold/release to settle on the target zone, with synchronized `[LMB]` prompts; Xbox controller original single/dual-stick controls remain 100% untouched.
+- **Fixed Input Unresponsiveness During Incoming Calls & Focus Changes**:
+  - Fixed an issue where an incoming phone call notification banner while driving or roaming locked out movement, steering, and camera look; hardened focus-loss/regain state reset and recovery.
+- **Fixed `TAB` Weapon Wheel Pulling the OS Cursor to the Foreground**:
+  - Holding `TAB` now keeps the OS cursor hidden and clipped inside the window while routing mouse motion smoothly to the weapon wheel, with zero camera whip when releasing `TAB`.
+- **Fast Incremental Upgrade**:
+  - Existing `0.0.9` users automatically skip ~280 GB of translated assets, all 789 movies, shaders, and PSO prewarm, re-running only Step 7 (executable relinking, a few seconds).
+
+### Previous Release Summary (`0.0.9`)
 
 - **Higher Frame Rates & Smoother Frame Pacing (Zero Quality/Resolution/RT Downgrade)**:
   - Further optimized CPU main-thread multi-core scheduling, render-thread recording hot paths, and offline Wave32 shader lowering (~995K fewer Wave32 DXIL instructions), improving average frame rate and cutting slow frames across city and driving routes;
@@ -39,9 +52,9 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## System Requirements (as of `0.0.9`)
+## System Requirements (as of `0.0.10`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.9`** (`v0.0.9`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.10`** (`v0.0.10`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -79,7 +92,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9), including `doomsday-0.0.9.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10), including `doomsday-0.0.10.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
