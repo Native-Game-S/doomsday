@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.0.10`）**：可安装、可进入 3D 自由漫游与驾驶；本版完成键鼠操作 5 项玩家反馈专项修复。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
+> **当前状态（`0.0.11`）**：可安装、可进入 3D 自由漫游与驾驶；本版合并第 4 轮键鼠修复（手机 `Backspace` 逐级返回、吃苹果等 13 处提示错位与全量提示图标单一真源）及 Low 帧尾帧专项优化（零画质降级，RX 9070 1440p 1% low 降低 `4.5%–18.9%`、`>25 ms` 慢帧减少 `36%–99%`）。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
 >
 > **声明**：本项目与 Rockstar Games / Take-Two Interactive 无任何关联，**不包含任何游戏原始文件、受版权保护的游戏资产或密钥**；使用者必须自备合法拥有的 Xbox Series 原版文件（版本 `1.0.2.1`）。本仓库仅用于互操作性研究与自制移植开发。
 
@@ -22,20 +22,23 @@
 
 ---
 
-## 更新公告（`0.0.10`）
+## 更新公告（`0.0.11`）
 
-### doomsday 0.0.10 更新公告（键鼠操作专项修复：家里 Esc 冲突、撬锁与偷车点火「按住涨/松开落」、来电失灵、TAB 转盘光标）
+### doomsday 0.0.11 更新公告（手机 `Backspace` 逐级返回、全量提示图标单一真源修正、Low 帧与尾帧专项优化）
 
-- **修复家里长按 `Esc` 关电视误触发「休息」**：
-  - 优化 `Esc` / `Backspace` 长按判定与界面切换保护：长按关电视等界面切换为新提示（如「休息」）后须先松开按键才会响应下一项，不再一次长按串触「休息」；同时保留短按 `Esc` 正常开关暂停菜单与返回。
-- **新增撬锁与偷车点火（搭线启动）键鼠操作**：
-  - 统一采用直观的 **「按住涨 / 松开落」** 进度控制：按住鼠标左键（或 `Space` / `Enter`）进度稳定上涨、松开回落，通过「按-放-按-放」即可稳住目标位置，屏幕同步显示左键键帽提示；插 Xbox 手柄游玩时 100% 保留原版双/单摇杆操作不变。
-- **修复来电等场景按键失灵**：
-  - 修复驾驶或自由漫游中途弹出手机来电通知横幅时误锁死移动、转向与视角的问题；同时完善切窗失焦回焦点后的按键状态复位与焦点自愈。
-- **修复 `TAB` 武器转盘把鼠标箭头拉到前台**：
-  - 按住 `TAB` 打开武器转盘时保持系统光标隐藏并锁定在窗口内，直接移动鼠标顺畅选武器，松开 `TAB` 回到 3D 视角无镜头甩动。
+- **修复手机内按 `Backspace` 无法返回/退出**：
+  - 修正手机界面状态与返回动作映射：在手机主屏与任意子页面中均可按 `Backspace` 逐级返回直至收起手机，手机内按 `Esc` 直接收起手机不弹暂停菜单。
+- **修复吃苹果等场景提示与按键不一致（全量提示单一真源）**：
+  - 修正 13 处 Xbox 提示图标回退错位（如 `RB` 误显示为 `↑`，现统一显示 `[E]` 且按 `E` 生效），重构全量提示图标为单一真源并补齐 EXE 句柄提示挂钩；完整保留 `0.0.10` 电视长按 `Esc` 防串触、撬锁/偷车点火「按住涨/松开落」、来电不卡键与 `TAB` 武器转盘锁光标等全部键鼠修复。
+- **Low 帧与偶发卡顿优化（零画质/分辨率/光追降级）**：
+  - 落地纹理异步流送与批次合并、纹理/分配器/读回资源池化、几何后台预解码、写回缓存与无锁热路径，显著压低漫游与驾驶中的偶发卡顿与长尾帧；
+  - **1:1 原生最高画质实测**：AMD RX 9070 16 GB（1440p 1:1）市中心与驾驶 `1% low` 降低 **`4.5%–18.9%`**、`>25 ms` 慢帧减少 **`36%–99%`**；NVIDIA RTX 4060 Ti 16 GB（1440p 1:1）对比 `0.0.9` 无尾帧回退（驾驶稳态 `1% low` `73.84 ms`、市区 `56.64 ms`）。
 - **极速增量升级**：
-  - 已完成 `0.0.9` 转译的用户升级后自动跳过约 280 GB 大文件、全部 789 条视频、着色器与缓存预热，仅需几秒自动完成第 7 步主程序更新即可直接进游戏。
+  - 已完成 `0.0.9` / `0.0.10` 转译的用户升级后自动跳过约 280 GB 大文件、全部 789 条视频、着色器与缓存预热，仅需几秒自动完成第 7 步主程序更新即可直接进游戏。
+
+### 历史版本摘要（`0.0.10`）
+
+- **键鼠操作 5 项专项修复**：修复家里长按 `Esc` 关电视误触发「休息」（界面切换须先松手，保留短按 `Esc` 开关暂停）；新增撬锁与偷车点火（搭线启动）键鼠统一「按住涨 / 松开落」操作（手柄原版摇杆操作不变）；修复来电通知横幅与切窗场景按键失灵；修复按 `TAB` 打开武器转盘把鼠标箭头拉到前台的问题（光标保持隐藏锁定、松开无甩镜头）。
 
 ### 历史版本摘要（`0.0.9`）
 
@@ -52,9 +55,9 @@
 
 ---
 
-## 配置要求（以 `0.0.10` 时点为准）
+## 配置要求（以 `0.0.11` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.10`**（tag `v0.0.10`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.11`**（tag `v0.0.11`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
@@ -92,7 +95,7 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)，含 `doomsday-0.0.10.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)，含 `doomsday-0.0.11.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
 2. 双击 `doomsday启动器.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
@@ -214,7 +217,9 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.6`（`seq=745`，[`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
 | `doomsday-0.0.7`（`seq=750`，[`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)） | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | 几何阶段保留非融合两步舍入 `v_mad`/`v_mac` 并为 `SV_Position` 反向切片全部浮点算术附着 `!dx.precise`（根治 NVIDIA 人物服装/皮肤 Early-Z 黑色三角块与面部黑膜）。 |
 | `doomsday-0.0.8`（`seq=766`，[`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)） | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | 通用离线优化（OPT2–OPT4）：Wave32 静态安全 `max_min`/`fract` 与符号零不敏感裁剪、`lane_pairs` 守卫下沉/死半跳过/统一值单次求值，以及全量 8,765 支 Mesh Shader 动态 `setMeshOutputCounts` 与冗余 prologue `emitIndices` 消除。 |
-| **`doomsday-0.0.9`**（`seq=780`，[`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | 通用性能优化 R2：Wave32 `lane_pairs` 深度优化（`mask_bits`/`waveAnyTrue` 折叠、原生 SM 6.6 `wave_section` 降级、支配树 `phi` 与局部守卫下沉 `sink_guarded_selects`，Wave32 指令净减 995,323 条）。 |
+| `doomsday-0.0.9`（`seq=780`，[`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | 通用性能优化 R2：Wave32 `lane_pairs` 深度优化（`mask_bits`/`waveAnyTrue` 折叠、原生 SM 6.6 `wave_section` 降级、支配树 `phi` 与局部守卫下沉 `sink_guarded_selects`，Wave32 指令净减 995,323 条）。 |
+| `doomsday-0.0.10`（`seq=783`，[`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
+| **`doomsday-0.0.11`**（`seq=803`，[`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
 
 ---
 

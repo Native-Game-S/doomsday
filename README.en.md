@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.10`)**: installable; 3D free roam and driving work; includes five targeted native keyboard/mouse fixes. Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.11`)**: installable; 3D free roam and driving work; combines Round 4 native keyboard/mouse fixes (phone `Backspace` step-back, 13 prompt-icon fallback fixes & single-source prompt icons) with Low-Frame tail-latency optimization (zero quality downgrade; RX 9070 1440p 1% low reduced by `4.5%–18.9%`, `>25 ms` slow frames cut by `36%–99%`). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)** and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
@@ -22,20 +22,23 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.10`)
+## Release Notes (`0.0.11`)
 
-### doomsday 0.0.10 Update (Native Keyboard & Mouse Fixes: Safehouse Esc Conflict, Lockpick & Car Hotwire Hold-to-Rise / Release-to-Fall, Incoming-Call Input Lockout, TAB Weapon Wheel Cursor)
+### doomsday 0.0.11 Update (Phone `Backspace` Step-Back, Single-Source Prompt Icons & 13 Fallback Fixes, Low-Frame Tail-Latency Optimization)
 
-- **Fixed Safehouse Hold-`Esc` TV Quit Accidentally Triggering Rest**:
-  - Refined `Esc` / `Backspace` hold timing and context-transition latching: once turning off the TV transitions the screen to a new prompt (such as Rest), you must release the key before the next prompt activates, while short-tapping `Esc` continues to open/close the Pause menu and cancel UI cleanly.
-- **Added Native Keyboard & Mouse Support for Lockpick & Car Hotwire / Ignition**:
-  - Uses one unified, intuitive **Hold to Rise / Release to Fall** gauge: hold Left Mouse Button (or `Space` / `Enter`) to raise progress and release to let it fall, alternating hold/release to settle on the target zone, with synchronized `[LMB]` prompts; Xbox controller original single/dual-stick controls remain 100% untouched.
-- **Fixed Input Unresponsiveness During Incoming Calls & Focus Changes**:
-  - Fixed an issue where an incoming phone call notification banner while driving or roaming locked out movement, steering, and camera look; hardened focus-loss/regain state reset and recovery.
-- **Fixed `TAB` Weapon Wheel Pulling the OS Cursor to the Foreground**:
-  - Holding `TAB` now keeps the OS cursor hidden and clipped inside the window while routing mouse motion smoothly to the weapon wheel, with zero camera whip when releasing `TAB`.
+- **Fixed Phone `Backspace` Cancel & Step-Back**:
+  - Fixed phone UI state detection and cancel-action mapping so pressing `Backspace` steps back cleanly through phone subpages and closes the phone, and pressing `Esc` inside the phone closes it directly without popping up the Pause menu.
+- **Fixed Prompt-vs-Key Mismatches (Single-Source Prompt Icons)**:
+  - Fixed 13 misaligned Xbox fallback icon mappings (e.g., `RB` previously shown as `↑` is now unified as `[E]` and activates on `E`), consolidated all prompt icons onto a single source of truth, and hooked the remaining executable handle-icon sites; preserves all `0.0.10` native KBM fixes (safehouse hold-`Esc` TV quit, lockpick/hotwire hold-to-rise, incoming-call input recovery, and hidden locked cursor on the `TAB` weapon wheel).
+- **Low-Frame & Stutter Optimization (Zero Quality / Resolution / RT Downgrade)**:
+  - Implemented asynchronous texture streaming with burst batching, pooled textures/allocators/readbacks, background geometry sidecar pre-decoding, Write-Back staging pools, and lock-free hot paths to substantially cut hitching and tail frames during roaming and driving;
+  - **1:1 Native Max-Quality Measurements**: AMD RX 9070 16 GB (1440p 1:1) reduces `1% low` by **`4.5%–18.9%`** and `>25 ms` slow frames by **`36%–99%`** across downtown and driving routes; NVIDIA RTX 4060 Ti 16 GB (1440p 1:1) shows zero tail-frame regression vs `0.0.9` (`73.84 ms` driving / `56.64 ms` downtown `1% low`).
 - **Fast Incremental Upgrade**:
-  - Existing `0.0.9` users automatically skip ~280 GB of translated assets, all 789 movies, shaders, and PSO prewarm, re-running only Step 7 (executable relinking, a few seconds).
+  - Existing `0.0.9` / `0.0.10` users automatically skip ~280 GB of translated assets, all 789 movies, shaders, and PSO prewarm, re-running only Step 7 (executable relinking, a few seconds).
+
+### Previous Release Summary (`0.0.10`)
+
+- **Five Targeted Native KBM Fixes**: Fixed safehouse hold-`Esc` TV quit accidentally triggering Rest (requires key release across prompt transitions while preserving short-tap `Esc` pause); added unified Hold-to-Rise / Release-to-Fall keyboard/mouse control for lockpicking and car hotwire/ignition (leaving Xbox controller sticks untouched); fixed incoming-call banner and focus-change input lockouts; fixed `TAB` weapon wheel exposing the OS cursor (keeps cursor hidden/clipped with zero camera whip on release).
 
 ### Previous Release Summary (`0.0.9`)
 
@@ -52,9 +55,9 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## System Requirements (as of `0.0.10`)
+## System Requirements (as of `0.0.11`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.10`** (`v0.0.10`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.11`** (`v0.0.11`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -92,7 +95,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10), including `doomsday-0.0.10.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11), including `doomsday-0.0.11.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -214,7 +217,9 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.6` (`seq=745`, [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
 | `doomsday-0.0.7` (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
 | `doomsday-0.0.8` (`seq=766`, [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)) | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | Cross-vendor offline passes (OPT2–OPT4): Wave32 static-safe `max_min`/`fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard sinking / dead-half skip / uniform single-evaluation, and dynamic `setMeshOutputCounts` with redundant prologue `emitIndices` elimination across all 8,765 Mesh Shaders. |
-| **`doomsday-0.0.9`** (`seq=780`, [`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | General Performance Optimization R2: deep Wave32 `lane_pairs` compiler passes (`mask_bits`/`waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, dominator-tree `phi` & partial-use guarded-select sinking `sink_guarded_selects`, `-995,323` Wave32 instructions). |
+| `doomsday-0.0.9` (`seq=780`, [`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | General Performance Optimization R2: deep Wave32 `lane_pairs` compiler passes (`mask_bits`/`waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, dominator-tree `phi` & partial-use guarded-select sinking `sink_guarded_selects`, `-995,323` Wave32 instructions). |
+| `doomsday-0.0.10` (`seq=783`, [`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
+| **`doomsday-0.0.11`** (`seq=803`, [`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
 
 ---
 
