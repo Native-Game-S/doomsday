@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.0.12`）**：可安装、可进入 3D 自由漫游与驾驶；本版离线修复 **AMD RX 6000 系列（RDNA2，如 RX 6750 GRE）第 8 步预热驱动编译器崩溃**并补齐预热 SEH 黑匣子，落地通用自验证决策 DAG 塌缩着色器优化与 CPU 主线程物理核隔离（零画质降级，RX 9070 1440p 1:1 最高画质市中心漫游突破 **`60 fps`**、驾驶约 `54.7 fps`），并修复开场 Logo 加速播放、44.1 kHz 音频撕裂与跨区显存压力震荡掉帧。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11，第 8 步预热编译全通）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
+> **当前状态（`0.0.13`）**：可安装、可进入 3D 自由漫游与驾驶；本版离线根治 **AMD RX 6000 系列（RDNA2，如 RX 6750 GRE）在 `32.0.21045.35002` 驱动下第 8 步预热至 `66000/93810` 处触发像素着色器编译崩溃（`amdxc64+0xcdef1c`）**，并落地 **描述符快照与 `CopyDescriptors` 尾帧专项优化**（零画质降级，新建描述符降 `44%–48%`，RX 9070 1440p 1:1 市中心达 **`60.8–61.4 fps`**、`city_1209 >33.3 ms` 归零、驾驶 `1% low` 降 `1.41 ms`，RTX 4060 Ti 1440p 市区升至 **`24.9 fps`**、驾驶升至 **`20.3 fps`**、`1% low 115.1 → 68.8 ms`）。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11，同款 `32.0.21045.35002` 驱动第 8 步 `96,375/96,375` 全通）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
 >
 > **声明**：本项目与 Rockstar Games / Take-Two Interactive 无任何关联，**不包含任何游戏原始文件、受版权保护的游戏资产或密钥**；使用者必须自备合法拥有的 Xbox Series 原版文件（版本 `1.0.2.1`）。本仓库仅用于互操作性研究与自制移植开发。
 
@@ -22,22 +22,22 @@
 
 ---
 
-## 更新公告（`0.0.12`）
+## 更新公告（`0.0.13`）
 
-### doomsday 0.0.12 更新公告（RX 6000 / RDNA2 预热崩溃离线修复、60 fps 性能突破、开场 Logo / 音频撕裂 / 跨区卡顿修复）
+### doomsday 0.0.13 更新公告（RDNA2 `32.0.21045.35002` 像素着色器预热崩溃离线根治 + 描述符尾帧专项优化）
 
-- **修复 AMD RX 6000 系列（RDNA2，如 RX 6750 GRE）第 8 步预热崩溃**：
-  - 离线着色器编译器在显式 waterfall 循环中保留 `getDimensions` 句柄一致性（修复 RDNA2 驱动 `amdxc64` PBQP 寄存器分配空指针崩溃），RDNA2 实机与 RX 9070 全部通过；
-  - 同步补齐第 8 步预热进程未处理 SEH 异常黑匣子日志与 minidump 捕获，后续排查不再静默退出。
-- **帧率与 1% low 再升级（零画质/分辨率/光追降级）**：
-  - 新增通用自验证纯读决策 DAG 塌缩离线着色器优化（`dag_collapse.rs`，`CS_ScreenProbes_ActivateRays` 耗时降 **`92%`**）、GPU 已完成等待省略、性能分析时间戳合并与 `≥8` 线程 CPU 主线程物理核隔离；
-  - **1:1 原生最高画质无升采样实测**：AMD RX 9070 16 GB（1440p 1:1）市中心漫游突破 **`60 fps`**（均耗时 `16.56–16.63 ms`，`1% low` 降 `2.6%–7.7%`）、驾驶 **`54.7 fps`**（`18.29 ms`）；NVIDIA RTX 4060 Ti 16 GB（1440p 1:1）市区 **`24.4 fps`**（`41.06 ms`），全量预热 `PASS_FAST` 且前台现场编译为 `0`。
-- **修复三项玩家实测体验问题**：
-  - 修复开场 Logo 视频异常加速（约 5.75× 过快播放），还原 `1.00×` 正常倍速与声画同步；
-  - 根治 44.1 kHz 音频设备混音撕裂与掉包（实测欠载掉包归零）；
-  - 修复跨区高负载偶发数秒剧烈掉帧（去除 `MEM_PRESSURE` 非本地显存误触发导致的单帧反复回收震荡）及过场关闭视频偶发闪退。
+- **离线根治 AMD RX 6000 系列（RDNA2，如 RX 6750 GRE）在 `32.0.21045.35002` 驱动下的第 8 步预热崩溃**：
+  - 针对 `0.0.12` 通过全部 2,565 个计算着色器后在 `[GM] 66000/93810` 触发 `amdxc64.dll+0xcdef1c` 空指针崩溃的问题，定位到 AMD `.35002` 驱动 PS 入口块下沉 Pass 将入口块零使用 `loadInput.f32` 下沉至晚于非入口块隐式导数 `sample.f32` 坐标组装处；
+  - 离线着色器编译器在 `Module::optimise()` 末尾新增通用 Pass **`guard_sunk_input_sample_coords()`**（对满足条件的非入口块隐式导数采样插入严格 IEEE-754 逐比特恒等 `fadd float %coord, -0.0`，零画质影响、零运行时桥）；本机逐字节同版本驱动 `32.0.21045.35002` RDNA2（`0x13C0`）实测完整 Step 8 `--prewarm-pso --fresh` **`96,375 / 96,375` 0 崩溃 0 失败 `PASS_FAST`**。
+- **描述符快照与 `CopyDescriptors` 尾帧专项优化（零画质/分辨率/光追降级）**：
+  - 落地 `P380` 专属 `2×32,768` 紧凑静态池（1 槽零拷贝直绑率 `99.9%+`，静态池轮换归零 `rot = 0`）与动态 `R0/R1/R2` 原地 L2 热槽位复用（活跃工作集压降 `-97%` 至 `~1.1 MiB`，每帧新建描述符降 `44%–48%`、快照调用降 `34%–40%`）；
+  - **1:1 原生最高画质无升采样实测**：AMD RX 9070 16 GB（1440p 1:1）市中心漫游升至 **`60.8–61.4 fps`**（`city_1209 16.44 ms`、`>33.3 ms` 归零；`city_2148 16.29 ms`），驾驶 `54.6 fps`（`1% low 26.01 → 24.60 ms`）；NVIDIA RTX 4060 Ti 16 GB（1440p 1:1）市区升至 **`24.9 fps`**（`41.06 → 40.12 ms`、`1% low 66.17 → 62.33 ms`），驾驶升至 **`20.3 fps`**（`51.47 → 49.21 ms`、`1% low 115.09 → 68.84 ms`）。
 - **增量升级提示**：
-  - 因本版更新了离线着色器编译器，已完成旧版转译的用户升级后仍会自动跳过约 280 GB 大文件与全部 789 条视频，仅自动重跑着色器、主程序与 PSO 缓存预热即可进入游戏。
+  - 因本版更新了离线着色器编译器与原生运行库，已完成旧版转译的用户升级后仍会自动跳过约 280 GB 大文件与全部 789 条视频，仅自动更新着色器、主程序与 PSO 预热缓存即可进入游戏。
+
+### 历史版本摘要（`0.0.12`）
+
+- **RX 6000 / RDNA2 预热 PBQP 崩溃修复 + 60 fps 性能突破 + 体验修复**：离线保留 waterfall 循环 `getDimensions` 句柄一致性并补齐预热 SEH 黑匣子；新增 `dag_collapse.rs`（`CS_ScreenProbes_ActivateRays -92%`）、GPU 等待省略与主线程物理核隔离（RX 9070 1440p 市中心突破 `60 fps`）；修复开场 Logo 5.75× 加速、44.1 kHz 音频撕裂（掉包归零）与跨区 `MEM_PRESSURE` 震荡掉帧。
 
 ### 历史版本摘要（`0.0.11`）
 
@@ -62,9 +62,9 @@
 
 ---
 
-## 配置要求（以 `0.0.12` 时点为准）
+## 配置要求（以 `0.0.13` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.12`**（tag `v0.0.12`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.13`**（tag `v0.0.13`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
@@ -80,8 +80,8 @@
 
 ### 1. AMD 显卡（当前可玩）
 
-- **实机验证型号**：目前在 **AMD Radeon RX 9070 16 GB** 上完成完整 3D 实机验证（2560×1440 最高画质、内部渲染比例 1:1、无升采样、不锁帧），开场与轻载场景约 60–72 fps，开放世界市中心漫游突破 **60 fps**（约 `16.56–16.63 ms/帧`）、驾驶约 **54.7 fps**（约 `18.29 ms/帧`）；并已在 RDNA2 架构硬件（`0x13C0`）上验证 `0.0.12` 第 8 步预热着色器编译全量通过。
-- **硬件与驱动要求**：需支持 DXR 1.1、网格着色器（Mesh Shaders）、D3D12 增强屏障（Enhanced Barriers）、Shader Model 6.6 与百万级视图堆（对应 RX 6000 / RX 7000 / RX 9000 系列，驱动最低 Adrenalin 23.2.1，强烈推荐最新正式版；`0.0.12` 已离线修复 RX 6000 / RDNA2 第 8 步预热驱动 PBQP 崩溃；RX 5000 及更早显卡不支持 DXR 1.1 与网格着色器）。**除 RX 9070 16 GB 外的其它 AMD 独显 3D 帧率尚未逐一实机测试。**
+- **实机验证型号**：目前在 **AMD Radeon RX 9070 16 GB** 上完成完整 3D 实机验证（2560×1440 最高画质、内部渲染比例 1:1、无升采样、不锁帧），开场与轻载场景约 60–72 fps，开放世界市中心漫游达 **60.8–61.4 fps**（约 `16.29–16.44 ms/帧`）、驾驶约 **54.6 fps**（约 `18.31 ms/帧`，`1% low 24.60 ms`）；并已在 RDNA2 架构硬件（`0x13C0`，同款 `32.0.21045.35002` 驱动）上验证 `0.0.13` 第 8 步全量 `96,375/96,375` PSO 预热 0 崩溃通过。
+- **硬件与驱动要求**：需支持 DXR 1.1、网格着色器（Mesh Shaders）、D3D12 增强屏障（Enhanced Barriers）、Shader Model 6.6 与百万级视图堆（对应 RX 6000 / RX 7000 / RX 9000 系列，驱动最低 Adrenalin 23.2.1，强烈推荐最新正式版；`0.0.12~0.0.13` 已离线根治 RX 6000 / RDNA2 第 8 步预热两类驱动编译器崩溃；RX 5000 及更早显卡不支持 DXR 1.1 与网格着色器）。**除 RX 9070 16 GB 外的其它 AMD 独显 3D 帧率尚未逐一实机测试。**
 - **系统与 Agility SDK**：要求 64 位 Windows 10 2004 (19041)+ 或 Windows 11（推荐 Win11 22H2+）。发布包已随带微软官方可再分发 D3D12 Agility SDK（`d3d12/D3D12Core.dll` 1.621.0），在驱动支持 D3D12 Enhanced Barriers 的环境下自动加载。
 - **显存要求与 8 GB 显存警示**：
   - `0.0.3` 零画质降级纯原生释放优化后，2560×1440 最高画质 1:1 实测本地显存占用：开场/植被轻载约 **6.7–7.0 GiB**，高速驾驶/市中心漫游约 **7.1–7.7 GiB**，跨区与长时移动可真实回落不再单调只增；因此**显存最低 12 GB、推荐 16 GB+**。
@@ -227,7 +227,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.9`（`seq=780`，[`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | 通用性能优化 R2：Wave32 `lane_pairs` 深度优化（`mask_bits`/`waveAnyTrue` 折叠、原生 SM 6.6 `wave_section` 降级、支配树 `phi` 与局部守卫下沉 `sink_guarded_selects`，Wave32 指令净减 995,323 条）。 |
 | `doomsday-0.0.10`（`seq=783`，[`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
 | `doomsday-0.0.11`（`seq=803`，[`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
-| **`doomsday-0.0.12`**（`seq=822`，[`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)） | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | 新增通用自验证纯读决策 DAG 塌缩 pass（`dag_collapse.rs`）与显式 waterfall 循环 `getDimensions` 句柄一致性保留（`opt.rs::localize_heap_handles()`，离线修复 AMD RX 6000 / RDNA2 驱动 PBQP 预热崩溃）。 |
+| `doomsday-0.0.12`（`seq=822`，[`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)） | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | 新增通用自验证纯读决策 DAG 塌缩 pass（`dag_collapse.rs`）与显式 waterfall 循环 `getDimensions` 句柄一致性保留（`opt.rs::localize_heap_handles()`，离线修复 AMD RX 6000 / RDNA2 驱动 PBQP 预热崩溃）。 |
+| **`doomsday-0.0.13`**（`seq=831`，[`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | 新增像素着色器非入口块隐式导数采样坐标守卫（`opt.rs::guard_sunk_input_sample_coords()`，严格 IEEE-754 逐比特恒等 `fadd -0.0`），离线根治 AMD RDNA2 驱动 `32.0.21045.35002` 第 8 步预热 `amdxc64+0xcdef1c` 空指针崩溃。 |
 
 ---
 

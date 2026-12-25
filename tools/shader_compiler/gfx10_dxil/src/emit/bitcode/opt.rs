@@ -450,6 +450,181 @@ impl Module {
                 self.drop_dead();
             }
         }
+        self.guard_sunk_input_sample_coords();
+    }
+
+    /// AMD RDNA2 (`32.0.21045.35002`, `amdxc64.dll` pass `0xa0e320` -> IL->SC
+    /// `0xcdef1c`) null-dereference guard (OI-020):
+    ///
+    /// In Pixel Shaders, `32.0.21045.35002` enables entry-block sinking of
+    /// `IL_OP_MOV(INTERP)` (`dx.op.loadInput.f32`) down to the LCA of its
+    /// non-entry uses (`0xa0e59c`). When a non-entry implicit-derivative sample
+    /// (`sample`, `sampleBias`, `sampleCmp`, `calculateLOD`) with a uniform
+    /// handle reads a BB-0 `loadInput.f32` directly as a coordinate while that
+    /// input has no uses in BB 0, AMD SC can visit the coordinate-assembly
+    /// `IL_OP_MOV` (`SC_OP_MOV_32 = 0x47c`) before the sunk input `MOV` has
+    /// been lowered to SC-IR (`operand[0] == NULL`), dereferencing NULL at
+    /// `amdxc64.dll+0xcdef1c` (`0xC0000005`).
+    ///
+    /// Materializing a strict IEEE-754 identity (`fadd float %coord, -0.0`,
+    /// bit-exact for all finite values, `+0.0`, `-0.0`, `±Inf`, and `qNaN`,
+    /// no fast-math flags) in the sample's block decouples the coordinate
+    /// assembly from the BB-0 `MOV(INTERP)` without adding waterfall overhead
+    /// or altering any floating-point bit pattern.
+    fn guard_sunk_input_sample_coords(&mut self) {
+        if !self.pixel || self.blocks.len() <= 1 {
+            return;
+        }
+        let Some(&li_fn) = self.func_ids.get("dx.op.loadInput.f32") else {
+            return;
+        };
+        let deriv_fns: Vec<(u32, usize)> = [
+            ("dx.op.sample.f32", 7usize),
+            ("dx.op.sampleBias.f32", 7usize),
+            ("dx.op.sampleCmp.f32", 7usize),
+            ("dx.op.calculateLOD.f32", 6usize),
+        ]
+        .into_iter()
+        .filter_map(|(name, coord_end)| self.func_ids.get(name).map(|&fid| (fid, coord_end)))
+        .collect();
+        if deriv_fns.is_empty() {
+            return;
+        }
+        let ann_fn = self.func_ids.get("dx.op.annotateHandle").copied();
+        let heap_fn = self.func_ids.get("dx.op.createHandleFromHeap").copied();
+        let i1_ty = self.type_ids.get(&TypeDef::Int(1)).copied().map(Ty);
+        let true_v = i1_ty.and_then(|t| self.const_ids.get(&(t, Const::Int(-1))).copied()).map(V::Const);
+
+        // Collect all BB-0 `dx.op.loadInput.f32` instructions.
+        let mut entry_load_inputs: HashSet<u32> = HashSet::new();
+        for &id in &self.blocks[0].body {
+            if let Op::Call(f, _) = self.insts[id as usize].op
+                && f == li_fn
+            {
+                entry_load_inputs.insert(id);
+            }
+        }
+        if entry_load_inputs.is_empty() {
+            return;
+        }
+
+        // Any BB-0 `loadInput.f32` already used inside BB 0 has LCA == BB 0,
+        // so `0xa0e320` (`0xa0e5c0: cmp [rdi+0x168], rax; je SKIP`) never sinks it.
+        let mut used_in_entry: HashSet<u32> = HashSet::new();
+        for &id in &self.blocks[0].body {
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(u) = v
+                    && entry_load_inputs.contains(&u)
+                {
+                    used_in_entry.insert(u);
+                }
+            });
+        }
+        if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[0].term
+            && entry_load_inputs.contains(&u)
+        {
+            used_in_entry.insert(u);
+        }
+        let sinkable: HashSet<u32> = entry_load_inputs
+            .into_iter()
+            .filter(|id| !used_in_entry.contains(id))
+            .collect();
+        if sinkable.is_empty() {
+            return;
+        }
+
+        // First scan whether any non-entry uniform implicit-derivative sample
+        // directly consumes a sinkable BB-0 `loadInput.f32` coordinate.
+        let is_non_uniform_handle = |handle: V, insts: &[super::Inst]| -> bool {
+            let Some(t) = true_v else { return false };
+            let (Some(af), Some(hf)) = (ann_fn, heap_fn) else { return false };
+            if let V::Inst(ai) = handle
+                && let Op::Call(f1, ref aargs) = insts[ai as usize].op
+                && f1 == af
+                && let Some(&V::Inst(hi)) = aargs.get(1)
+                && let Op::Call(f2, ref hargs) = insts[hi as usize].op
+                && f2 == hf
+            {
+                return hargs.get(3) == Some(&t);
+            }
+            false
+        };
+
+        let mut any_hit = false;
+        for b in 1..self.blocks.len() {
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, ref args) = self.insts[id as usize].op
+                    && let Some(&(_, coord_end)) = deriv_fns.iter().find(|&&(df, _)| df == f)
+                    && !is_non_uniform_handle(args[1], &self.insts)
+                {
+                    let end = coord_end.min(args.len());
+                    if args[3..end].iter().any(|v| matches!(v, V::Inst(u) if sinkable.contains(u))) {
+                        any_hit = true;
+                        break;
+                    }
+                }
+            }
+            if any_hit {
+                break;
+            }
+        }
+        if !any_hit {
+            return;
+        }
+
+        let f32_ty = self.float();
+        let neg_zero = self.f32(0x8000_0000);
+
+        for b in 1..self.blocks.len() {
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old_body.len() + 4);
+            let mut guarded_in_block: HashMap<u32, V> = HashMap::new();
+
+            for id in old_body {
+                let coord_end = match &self.insts[id as usize].op {
+                    Op::Call(f, args) => deriv_fns
+                        .iter()
+                        .find(|&&(df, _)| df == *f)
+                        .filter(|_| !is_non_uniform_handle(args[1], &self.insts))
+                        .map(|&(_, end)| end.min(args.len())),
+                    _ => None,
+                };
+                if let Some(end) = coord_end {
+                    let mut needed: Vec<(usize, u32)> = Vec::new();
+                    if let Op::Call(_, ref args) = self.insts[id as usize].op {
+                        for ci in 3..end {
+                            if let V::Inst(u) = args[ci]
+                                && sinkable.contains(&u)
+                            {
+                                needed.push((ci, u));
+                            }
+                        }
+                    }
+                    if !needed.is_empty() {
+                        let mut to_patch: Vec<(usize, V)> = Vec::with_capacity(needed.len());
+                        for (ci, u) in needed {
+                            let g = *guarded_in_block.entry(u).or_insert_with(|| {
+                                let gid = self.insts.len() as u32;
+                                self.insts.push(super::Inst {
+                                    ty: f32_ty,
+                                    op: Op::BinStrict(Bin::Add, V::Inst(u), neg_zero),
+                                });
+                                new_body.push(gid);
+                                V::Inst(gid)
+                            });
+                            to_patch.push((ci, g));
+                        }
+                        if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                            for (ci, g) in to_patch {
+                                args[ci] = g;
+                            }
+                        }
+                    }
+                }
+                new_body.push(id);
+            }
+            self.blocks[b].body = new_body;
+        }
     }
 
     /// Lowering gives every forward edge into a join its own empty
@@ -7521,5 +7696,75 @@ mod tests {
         }
         assert_eq!(wf_nu, Some(f_bool), "waterfall-loop getDimensions must keep nonUniformIndex = false (RDNA2 PBQP guard)");
         assert_eq!(div_nu, Some(t_bool), "non-waterfall divergent getDimensions must still promote to nonUniformIndex = true (RDNA4 guard)");
+    }
+
+    #[test]
+    fn guard_sunk_input_sample_coords_decouples_non_entry_only_ps_inputs() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let entry = s.entry;
+        let blk1 = s.m.new_block();
+        let blk2 = s.m.new_block();
+        let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
+        let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+        let (c0, c1, c2) = (s.m.i8(0), s.m.i8(1), s.m.i8(2));
+        let iu = s.m.undef(i32t);
+        let fu = s.m.undef(f32t);
+        let res_ret = s.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+        // Three BB-0 loadInput.f32 values:
+        // - `u_entry`: also used in BB 0 (LCA == BB 0 -> must NOT be guarded).
+        // - `v_sunk`:  only used in non-entry blocks (sinkable -> MUST be guarded in sample.f32, NOT in sampleLevel.f32).
+        // - `cond_f`:  branch condition input.
+        let f0 = s.m.f32(0);
+        let f1 = s.m.f32(0x3f80_0000);
+        let u_entry = s.op(entry, "loadInput.f32", super::Attr::ReadNone, f32t, 4, &[k1, k0, c0, iu]);
+        let v_sunk = s.op(entry, "loadInput.f32", super::Attr::ReadNone, f32t, 4, &[k1, k0, c1, iu]);
+        let cond_f = s.op(entry, "loadInput.f32", super::Attr::ReadNone, f32t, 4, &[k1, k0, c2, iu]);
+        let u_used_in_entry = s.m.bin(entry, super::Bin::Add, u_entry, f1);
+        let cond = s.m.cmp(entry, super::pred::OGT, cond_f, f0);
+        s.m.terminate(entry, super::Term::CondBr(cond, blk1, blk2));
+
+        let tex_h = s.heap_handle_ex(blk1, k1, false, false, (2, 0x409), true, true);
+        let samp_h = s.heap_handle_ex(blk1, k1, true, false, (14, 0), true, true);
+        let samp = s.op(blk1, "sample.f32", super::Attr::ReadOnly, res_ret, 60, &[tex_h, samp_h, u_entry, v_sunk, fu, fu, k0, k0, iu, fu]);
+        let samp_lv = s.op(blk1, "sampleLevel.f32", super::Attr::ReadOnly, res_ret, 62, &[tex_h, samp_h, u_entry, v_sunk, fu, fu, k0, k0, iu, f0]);
+        let r0 = s.m.extract(blk1, samp, 0);
+        let r1 = s.m.extract(blk1, samp_lv, 0);
+        let sum = s.m.bin(blk1, super::Bin::Add, r0, r1);
+        let out = s.m.bin(blk1, super::Bin::Add, sum, u_used_in_entry);
+        s.op(blk1, "storeOutput.f32", super::Attr::NoUnwind, void, 5, &[k0, k0, c0, out]);
+        s.m.terminate(blk1, super::Term::Ret);
+
+        s.op(blk2, "storeOutput.f32", super::Attr::NoUnwind, void, 5, &[k0, k0, c0, v_sunk]);
+        s.m.terminate(blk2, super::Term::Ret);
+
+        s.m.optimise(ALL);
+
+        let sample_fn = s.m.func_ids["dx.op.sample.f32"];
+        let sample_lv_fn = s.m.func_ids["dx.op.sampleLevel.f32"];
+        let neg_zero = s.m.f32(0x8000_0000);
+
+        let mut checked_sample = false;
+        let mut checked_level = false;
+        for &id in &s.m.blocks[blk1].body {
+            if let super::Op::Call(f, ref args) = s.m.insts[id as usize].op {
+                if f == sample_fn {
+                    // coord0 (u_entry) was used in BB 0 -> left directly as loadInput.f32
+                    assert!(matches!(args[3], super::V::Inst(u) if matches!(s.m.insts[u as usize].op, super::Op::Call(..))),
+                        "entry-used loadInput coord0 must remain unguarded");
+                    // coord1 (v_sunk) had no BB-0 uses -> wrapped in strict `fadd %v_sunk, -0.0`
+                    let super::V::Inst(g) = args[4] else { panic!("expected guarded inst") };
+                    assert!(matches!(s.m.insts[g as usize].op, super::Op::BinStrict(super::Bin::Add, _, nz) if nz == neg_zero),
+                        "sinkable BB-0 loadInput coord1 in sample.f32 must be guarded by strict fadd -0.0");
+                    checked_sample = true;
+                } else if f == sample_lv_fn {
+                    // sampleLevel has explicit LOD (no implicit derivatives) -> must remain unguarded
+                    assert!(matches!(args[4], super::V::Inst(u) if matches!(s.m.insts[u as usize].op, super::Op::Call(..))),
+                        "sampleLevel.f32 must not be modified");
+                    checked_level = true;
+                }
+            }
+        }
+        assert!(checked_sample && checked_level);
     }
 }
