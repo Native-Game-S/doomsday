@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.13`)**: installable; 3D free roam and driving work; fixes the **AMD RX 6000 / RDNA2 (e.g. RX 6750 GRE) driver `32.0.21045.35002` Step 8 PSO prewarm pixel-shader crash at `66000/93810` (`amdxc64+0xcdef1c`)** offline, and lands **descriptor snapshot & `CopyDescriptors` tail-frame optimization** (zero quality downgrade; `-44%–48%` new descriptors/frame; RX 9070 1440p 1:1 reaches **`60.8–61.4 fps`** downtown with `0` `>33.3 ms` spikes on `city_1209` and `-1.41 ms` driving 1% low; RTX 4060 Ti 1440p rises to **`24.9 fps`** downtown and **`20.3 fps`** driving with `1% low 115.1 → 68.8 ms`). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.14`)**: installable; 3D free roam and driving work; lands **Round 5 Native KBM Fixes** — fixes non-pause 3D in-game menu context gating (safehouse bed `X` opens Sleep and advances in-game time; also unblocks phone home Reminders `X`, weapon wheel tab switching `E/Q`, and wardrobe/shop menus with zero Pause/Map regression) and **billiards mouse/keyboard cue aiming** (binds billiards axes `766/767/768/770` + generic Raw Input mouse-delta → analog axis pathway so moving the mouse left/right while holding `RMB` rotates the cue smoothly with zero snap-back); retains all `0.0.13` RDNA2 `32.0.21045.35002` prewarm crash fixes and descriptor tail-frame optimizations (RX 9070 1440p 1:1 `60.8–61.4 fps` downtown; RTX 4060 Ti 1440p `24.9 fps` downtown / `20.3 fps` driving). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
@@ -22,18 +22,22 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.13`)
+## Release Notes (`0.0.14`)
 
-### doomsday 0.0.13 Update (RDNA2 `32.0.21045.35002` Pixel-Shader Prewarm Crash Fix + Descriptor Tail-Frame Optimization)
+### doomsday 0.0.14 Update (Round 5 Native KBM: Non-Pause 3D Menu Gating + Billiards Mouse/Keyboard Aiming)
 
-- **Fixed AMD RX 6000 / RDNA2 (e.g. RX 6750 GRE) Driver `32.0.21045.35002` Step 8 Prewarm Crash**:
-  - Diagnosed the deterministic `amdxc64.dll+0xcdef1c` (`0xC0000005`) crash occurring around `[GM] 66000/93810` after all 2,565 compute shaders passed in `0.0.12`: AMD's `.35002` PS entry-block sinking pass sank an entry-only `loadInput.f32` past the coordinate assembly of a non-entry implicit-derivative `sample.f32`, leaving a null SC-IR operand during lowering.
-  - Added a generic offline compiler pass **`opt.rs::guard_sunk_input_sample_coords()`** at the end of `Module::optimise()` that decouples non-entry-only PS `loadInput.f32` coordinates on uniform-handle implicit-derivative texture ops via IEEE-754 bit-exact `fadd float %coord, -0.0` (zero visual difference, zero runtime bridge); verified `96,375 / 96,375` (`CS=2,565 + GM=93,810`) Step 8 `--prewarm-pso --fresh` with `0` crashes and `PASS_FAST` on local RDNA2 (`0x13C0`) running the exact `32.0.21045.35002` driver.
-- **Descriptor Snapshot & `CopyDescriptors` Tail-Frame Optimization (Zero Quality / Resolution / RT Downgrade)**:
-  - Landed a dedicated `P380` `2×32,768` compact static pool (`99.9%+` 1-slot zero-copy direct binding, `rot = 0`) plus in-place L2-hot dynamic `R0/R1/R2` context-slot reuse (`-97%` active working set to `~1.1 MiB`, `-44%–48%` new descriptors/frame, `-34%–40%` snapshot calls/frame);
-  - **1:1 Native Max-Quality Measurements (No Upscaling)**: AMD RX 9070 16 GB (1440p 1:1) reaches **`60.8–61.4 fps`** downtown (`city_1209 16.44 ms` with `0` `>33.3 ms` spikes; `city_2148 16.29 ms`) and **`54.6 fps`** driving (`1% low 26.01 → 24.60 ms`); NVIDIA RTX 4060 Ti 16 GB (1440p 1:1) improves to **`24.9 fps`** downtown (`41.06 → 40.12 ms`, `1% low 66.17 → 62.33 ms`) and **`20.3 fps`** driving (`51.47 → 49.21 ms`, `1% low 115.09 → 68.84 ms`).
-- **Incremental Upgrade**:
-  - Because this release updates the offline shader compiler and native runtime, existing users upgrading from earlier versions still automatically skip ~280 GB of translated assets and all 789 movies, re-running only shaders, executable relinking, and PSO prewarm.
+- **Fixed Non-Pause 3D In-Game Menu Key Lockouts (Safehouse Sleep `X` & Sibling Menus)**:
+  - Replaced blanket `PauseOrMap` gating with generic context- and enabled-action-driven gates (`MenuAny`, `MenuNoWheel`, `MenuExclusive`, `CursorOrOverlay`, `PauseOrMap`);
+  - Safehouse bed `X` now opens the Sleep menu (compound arrow prompts such as Alarm display the unified Arrow Keys icon; `Up/Down` adjusts alarm, `Enter` sleeps and advances time), and sibling non-pause 3D menus (Phone home Reminders `X`, Weapon Wheel tab switch `E/Q`, wardrobe/shop) work cleanly with zero Pause/Map regression.
+- **Fixed Billiards Aim Trajectory Rotation (Generic Raw Input Mouse-Delta → Analog Axis Pathway)**:
+  - Bound billiards analog axes (`766/767/768/770`) plus 25 scene-exclusive unnamed analog axes with single-source-of-truth prompt icons;
+  - Added a generic Raw Input mouse-delta → analog `ActionNode` pathway decoupled from `camera_look_update`: moving the mouse left/right while holding `RMB` smoothly rotates the billiards cue and aim line with zero snap-back when stopping; `A/D` and `Left/Right` also fine-tune aim, `S`/`LMB` pulls back and shoots cleanly, and normal 3D mouse look and Xbox controller passthrough remain untouched.
+- **Instant Zero-Recook Upgrade**:
+  - Only the native input platform library and launcher changed; existing `0.0.13` users automatically skip all Steps 1–8 (zero recooking, zero re-prewarming) and can launch straight into the game after updating. Users upgrading from `0.0.12` or earlier still automatically receive `0.0.13`'s incremental shader/prewarm updates.
+
+### Previous Release Summary (`0.0.13`)
+
+- **RDNA2 `32.0.21045.35002` Pixel-Shader Prewarm Crash Fix + Descriptor Tail-Frame Optimization (Zero Quality Downgrade)**: Added `opt.rs::guard_sunk_input_sample_coords()` (IEEE-754 bit-exact `fadd -0.0`) passing full `96,375/96,375` prewarm on RDNA2 `.35002`; landed compact `P380` static pool and in-place L2-hot dynamic slot reuse (`-44%–48%` new descriptors/frame; RX 9070 1440p `60.8–61.4 fps` downtown; RTX 4060 Ti 1440p `24.9 fps` downtown / `20.3 fps` driving).
 
 ### Previous Release Summary (`0.0.12`)
 
@@ -62,9 +66,9 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## System Requirements (as of `0.0.13`)
+## System Requirements (as of `0.0.14`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.13`** (`v0.0.13`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.14`** (`v0.0.14`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -228,7 +232,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.10` (`seq=783`, [`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
 | `doomsday-0.0.11` (`seq=803`, [`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
 | `doomsday-0.0.12` (`seq=822`, [`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)) | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | Added generic self-verifying pure-read decision-DAG collapsing pass (`dag_collapse.rs`) and explicit waterfall-loop `getDimensions` uniformity preservation (`opt.rs::localize_heap_handles()`, fixing AMD RX 6000 / RDNA2 driver PBQP prewarm crashes offline). |
-| **`doomsday-0.0.13`** (`seq=831`, [`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Added pixel-shader non-entry-only `loadInput.f32` implicit-derivative sample coordinate guard (`opt.rs::guard_sunk_input_sample_coords()`, IEEE-754 bit-exact `fadd -0.0`), fixing AMD RDNA2 driver `32.0.21045.35002` Step 8 prewarm `amdxc64+0xcdef1c` null-dereference crashes offline. |
+| `doomsday-0.0.13` (`seq=831`, [`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Added pixel-shader non-entry-only `loadInput.f32` implicit-derivative sample coordinate guard (`opt.rs::guard_sunk_input_sample_coords()`, IEEE-754 bit-exact `fadd -0.0`), fixing AMD RDNA2 driver `32.0.21045.35002` Step 8 prewarm `amdxc64+0xcdef1c` null-dereference crashes offline. |
+| **`doomsday-0.0.14`** (`seq=836`, [`v0.0.14`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.14)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
 
 ---
 
