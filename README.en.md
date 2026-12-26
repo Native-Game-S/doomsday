@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.16`)**: installable; 3D free roam, story missions, and driving work; ships **BUG #13 (P0) High-Speed City-Entry Streaming & Texture Burst Fixes** (adaptive 3D concurrency & core isolation for background streaming decompression and memory prezeroing, 128 MiB async texture staging ring with wraparound reclamation, and 32 GiB RAM pressure threshold fix), **PSO Hot-Seed Round 3** (10 heavy BUG #13 PSOs + 24 Nine1Nine club keys added to the built-in 3,224-key seed, cutting clean-first-run post-anchor `fg_disk_hit` from `28/30.1 ms` to `4/0.8 ms`), and **Round 8 Native KBM Fixes** (`#12/#14` interactive cutscene hold `LMB/E` unresponsive and `#16` handheld photo/notebook inspect `X/Y` unresponsive, with Xbox controller 100% untouched). Native 1440p 1:1 max quality (no upscaling): RX 9070 **`61.0–62.8 fps`** downtown / **`57.0 fps`** driving (`0` frames `>33.3 ms` across all three routes); RTX 4060 Ti 16 GB (measured on `0.0.15`; remote host unavailable during `0.0.16` release window) clean first run **`25.8 fps`** downtown (`25.3 fps` warm). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.17`)**: installable; 3D free roam, story missions, and driving work; **Performance Closure Release** delivering **BUG #11 (P0) Chase-Zone Particle Avalanche Fix** (fixed `PcProgram +0x27` ABI layout misalignment causing GPU particle `slot 0` ghost-particle runaway, restoring `mark_004` bridge from `19 fps` to **`62.2–66.8 fps`** and `mark_003` bushes to **`65.1 fps`** with `0` frames `>33.3 ms`), **1% Low Command-Recording & Bubble Optimizations** (contiguous texture barrier coalescing, per-CL `ExecuteIndirect` cache, contiguous `CopyDescriptors` run coalescing, and bounded `dxr_geom_sidecar` predecode LRU; `-2.10 ms` same-session / `-2.33 ms` `FRAME_TRACE` 1% low downtown and eliminating `2.003 CPU-ms/f` sidecar re-decoding on `drive_real`), and **PSO Hot-Seed Rounds 4+5 (`G6SD0002`)** (3,251 built-in keys + 1,600-entry zero-DXIL descriptor pack with read-only `shaders.rpf` on-demand stage borrowing; `0/0.0 ms` `WORLD_ANCHOR` foreground hits and `0` Class-B dynamic Gfx hits across all 12/12 RX 9070 runs, `cold_compile=0 / load_miss=0`). Native 1440p 1:1 max quality (no upscaling): RX 9070 **`59.0–60.5 fps`** downtown (single runs `60.7–61.3 fps`, `0/3r >33.3 ms` on `city_1209`) / **`56.0 fps`** driving / **`65.1–66.8 fps`** on `#11` `mark_003`/`mark_004`; RTX 4060 Ti 16 GB (measured on `0.0.15`; not re-tested on `0.0.17`) clean first run **`25.8 fps`** downtown (`25.3 fps` warm). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options & settings UI -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
@@ -22,9 +22,28 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.16`)
+## Release Notes (`0.0.17`)
 
-### doomsday 0.0.16 Update (BUG #13 High-Speed City-Entry P0, PSO Hot-Seed Round 3, and Round 8 Native KBM Fixes)
+### doomsday 0.0.17 Update (Performance Closure: BUG #11 Particle Avalanche Fix, 1% Low Recording Tail Optimization, and PSO Hot-Seed Rounds 4+5 `G6SD0002`)
+
+- **BUG #11 (P0) Chase-Zone Particle Avalanche Frame-Drop Fix**:
+  - **Native `PcProgram +0x27` ABI Layout Fix**: Reordered `PcProgram` so `root_const_words` sits back at native byte `+0x27`, fixing unpatched RAGE particle dispatchers skipping `emitter_slot` root constants and piling all active GPU particle emitters into `slot 0` (ghost-particle avalanche);
+  - **RX 9070 1440p 1:1 Verification**: Restored `mark_004` concrete bridge from `19 fps` to **`62.2–66.8 fps`** (`14.98 ms`, `1% low 20.78 ms`, `0` frames `>33.3 ms`) and `mark_003` palm bushes to **`65.1 fps`** (`15.36 ms`, `1% low 19.45 ms`, `0` frames `>33.3 ms`), cutting particle light-atlas compute `P95` by ~`97.5%`.
+- **1% Low Command-Recording & Bubble Optimizations (Zero Quality/Resolution/RT Downgrade)**:
+  - **Recording & Descriptor Hot-Path Slimming**: Added within-call contiguous/overlapping texture barrier mip/array coalescing (`-129` to `-321` barriers/frame), per-CL `ExecuteIndirect (sig, argbuf)` caching (`96.1%–98.3%` hit rate), and `CopyDescriptors` contiguous source-handle run coalescing (using `CopyDescriptorsSimple` for single-run tables);
+  - **Bounded `dxr_geom_sidecar` Predecode LRU Guard**: Diagnosed `drive_real` motel far-LOD cycling exposing `37.5k` redundant sidecar re-decodes and added a bounded `hot_repeat` guard (immediately cleared on `Moderate+` VRAM pressure), plus raised buffer DMA batch cap to `1,024` and normal-pressure spare `DEFAULT` slabs to `2`;
+  - **Measured Gains**: Same-session downtown `1% low` improved by **`-2.10 ms`** (`-2.33 ms` on `FRAME_TRACE`), `drive_real` redundant sidecar+zlib CPU cost (`2.003 ms/f`) dropped out of Top-30, and render-worker `>250 µs` sidecar stalls dropped `-67%`.
+- **PSO Hot-Seed Rounds 4+5 (`G6SD0002` + Read-Only `shaders.rpf` Stage Borrowing)**:
+  - Added recovered dynamic blueprint keys (`bp_id=74204`, etc.) for **`3,251`** built-in seed keys plus a compact zero-DXIL **`G6SD0002`** descriptor pack (`1,600` entries, `110,388 B`) with two-phase gated `DynPreloadRunner` borrowing missing stages on demand from read-only `shaders.rpf` under 5-layer verification (`4` PSOs / `22.3 KiB` / `0.11–0.18 ms`, `fail=0`);
+  - **Clean First-Run Results**: **`0/0.0 ms`** `WORLD_ANCHOR fg_disk_hit` and `0` Class-B dynamic Gfx hits across all 12/12 RX 9070 runs (`newgame` `0/0.0 ms` total, `city_1209` clean S1 `gfx=0 / comp=0`), with `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`.
+- **Incremental Upgrade**:
+  - Users upgrading from `0.0.16` automatically skip Steps 1–7 (~280 GB assets, all 789 movies, shaders, and `doomsday.exe` relink), sync updated runtime DLLs, and refresh Step 8 once for the updated PSO manifest to generate the 3,251-key seed and `G6SD0002` descriptor pack.
+- **Known Issues (Honest Status)**:
+  - At 2560×1440 1:1 max settings, RX 9070 3-run steady means are `city_1209` **`16.95 ms (59.01 fps, 0/3r >33.3 ms; r2 16.49 ms)`**, `city_2148` **`16.53 ms (60.51 fps, 2/3r >33.3 ms)`**, and `drive_real` **`17.85 ms (56.01 fps, 3/3r >33.3 ms)`** — **`drive_real` average and 3-route 1% low ratios (`1.48×–1.63×`) remain above target**;
+  - Exact story checkpoints for **BUG #11** and **KBM `#12/#14/#16`** plus **320 Hz + driver overlay** environments await player confirmation; remote **RTX 4060 Ti** was not re-tested for `0.0.17`;
+  - Experimental 3/4-slot in-flight ring toggle **`GTA6_EXP_INFLIGHT_2` remains OFF by default**.
+
+### Previous Release Summary (`0.0.16`)
 
 - **BUG #13 (P0) High-Speed City-Entry Stutter & Frame-Drop Fixes**:
   - **Adaptive 3D Concurrency & Core Isolation**: Background streaming decompression and memory prezero workers now adapt concurrency during active 3D gameplay and avoid main render cores so streaming spikes no longer starve rendering or audio threads;
@@ -99,9 +118,9 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## System Requirements (as of `0.0.16`)
+## System Requirements (as of `0.0.17`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.16`** (`v0.0.16`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.17`** (`v0.0.17`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -117,7 +136,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ### 1. AMD GPUs (Currently Playable)
 
-- **Verified Hardware**: Complete 3D gameplay testing has been performed on an **AMD Radeon RX 9070 16 GB** at 2560×1440 native maximum quality (1:1 render scale, no upscaling, uncapped framerate): ~60–72 fps in opening/light scenes, **61.0–62.8 fps** (`15.92–16.41 ms/frame`, `0` frames `>33.3 ms`) in downtown open-world roaming, and **57.0 fps** (`17.55 ms/frame`, `1% low 23.92 ms`, `0` frames `>33.3 ms`) while driving; full `96,375/96,375` Step 8 PSO prewarm compilation has also been verified on RDNA2 hardware (`0x13C0`, exact `32.0.21045.35002` driver).
+- **Verified Hardware**: Complete 3D gameplay testing has been performed on an **AMD Radeon RX 9070 16 GB** at 2560×1440 native maximum quality (1:1 render scale, no upscaling, uncapped framerate): ~60–73 fps in opening/light scenes, **59.0–60.5 fps** downtown open-world roaming (single runs up to `60.7–61.3 fps`, `0/3r` frames `>33.3 ms` on `city_1209`), **56.0 fps** (`17.85 ms/frame`) while driving, and **65.1–66.8 fps** (`0` frames `>33.3 ms`) on `#11` `mark_003`/`mark_004`; full `96,375/96,375` Step 8 PSO prewarm compilation has also been verified on RDNA2 hardware (`0x13C0`, exact `32.0.21045.35002` driver).
 - **Architecture & Driver Requirements**: Requires DXR 1.1, Mesh Shaders, D3D12 Enhanced Barriers, Shader Model 6.6, and a 1,000,000-descriptor View Heap (AMD Radeon RX 6000 / RX 7000 / RX 9000 Series; Adrenalin 23.2.1 minimum, latest stable release strongly recommended; `0.0.12–0.0.13` fix both AMD RX 6000 / RDNA2 Step 8 prewarm compiler crashes offline; RX 5000 and older lack DXR 1.1 and Mesh Shaders). **Other discrete AMD GPU models have not yet been individually benchmarked in 3D.**
 - **OS & Agility SDK**: Requires 64-bit Windows 10 2004 (19041)+ or Windows 11 (Win11 22H2+ recommended). The release package bundles Microsoft's official redistributable D3D12 Agility SDK (`d3d12/D3D12Core.dll` 1.621.0), loaded automatically whenever the driver supports D3D12 Enhanced Barriers.
 - **VRAM & 8 GB GPU Warning**:
