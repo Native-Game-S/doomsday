@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.15`)**: installable; 3D free roam, story missions, and driving work; ships **Rounds 6 & 7 Native KBM Fixes** (mixed-aim camera rotation such as yacht water-cannon `#4`, Chapter 1 finale resist QTE `308` & melee block/counter `Space` / armed-melee pass-through / shove `R` / grapple turn `Ctrl`, stealth melee grab `[LMB]` `#9-A`, Chuck's weapon shop `Q/E` tabs `#10`, bicycle/motorcycle bindings `#5`), **P0 Audio & Glyph Fixes** (Opus queue-head deadlock causing global silence `#6/#9-B` and phone/HUD dynamic Chinese glyph corruption `#7`), **Present Periodic-Stutter & Fast-Mouse Mip-Thrash Optimizations** (`#8`, `-12.5 ms` 1% low under 800°/s camera whip), and **Built-in PSO Hot-Seed Clean-First-Run Closure** (`#1`: zero `WORLD_ANCHOR` foreground disk hits on RX 9070; RTX 4060 Ti clean-first-run foreground PSO load cut `1,838 → 66.9 ms` with zero `>=20 ms` spikes). Native 1440p 1:1 max quality (no upscaling): RX 9070 **`61.1–61.8 fps`** downtown / **`56.5 fps`** driving (`0` frames `>33.3 ms` across all three routes); RTX 4060 Ti 16 GB clean first run **`25.8 fps`** downtown (`25.3 fps` warm). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.16`)**: installable; 3D free roam, story missions, and driving work; ships **BUG #13 (P0) High-Speed City-Entry Streaming & Texture Burst Fixes** (adaptive 3D concurrency & core isolation for background streaming decompression and memory prezeroing, 128 MiB async texture staging ring with wraparound reclamation, and 32 GiB RAM pressure threshold fix), **PSO Hot-Seed Round 3** (10 heavy BUG #13 PSOs + 24 Nine1Nine club keys added to the built-in 3,224-key seed, cutting clean-first-run post-anchor `fg_disk_hit` from `28/30.1 ms` to `4/0.8 ms`), and **Round 8 Native KBM Fixes** (`#12/#14` interactive cutscene hold `LMB/E` unresponsive and `#16` handheld photo/notebook inspect `X/Y` unresponsive, with Xbox controller 100% untouched). Native 1440p 1:1 max quality (no upscaling): RX 9070 **`61.0–62.8 fps`** downtown / **`57.0 fps`** driving (`0` frames `>33.3 ms` across all three routes); RTX 4060 Ti 16 GB (measured on `0.0.15`; remote host unavailable during `0.0.16` release window) clean first run **`25.8 fps`** downtown (`25.3 fps` warm). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
@@ -22,9 +22,29 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## Release Notes (`0.0.15`)
+## Release Notes (`0.0.16`)
 
-### doomsday 0.0.15 Update (KBM R6+R7, Global Audio & Dynamic Glyph P0 Fixes, Built-in PSO Hot-Seed, and Present/Mip Tail-Frame Optimizations)
+### doomsday 0.0.16 Update (BUG #13 High-Speed City-Entry P0, PSO Hot-Seed Round 3, and Round 8 Native KBM Fixes)
+
+- **BUG #13 (P0) High-Speed City-Entry Stutter & Frame-Drop Fixes**:
+  - **Adaptive 3D Concurrency & Core Isolation**: Background streaming decompression and memory prezero workers now adapt concurrency during active 3D gameplay and avoid main render cores so streaming spikes no longer starve rendering or audio threads;
+  - **128 MiB Async Texture Staging Ring with Wraparound Reclamation**: Replaces blocking fallback uploads during heavy single-frame texture bursts (`fb_tot=0 / pool_miss=0`);
+  - **32 GiB RAM Pressure Fix**: Eliminated false `MEM_PRESSURE` triggers on 32 GiB RAM systems when physical memory headroom is ample.
+- **PSO Hot-Seed Round 3 (3,224 Built-in Keys, Zero Quality/RT Downgrade)**:
+  - Added 10 heavy BUG #13 city-entry PSOs and 24 Nine1Nine club leaked keys into the built-in manifest (`pso_hot_seed_w64_v6.bin`: `3,224` keys);
+  - Clean first-run measurements: post-anchor `fg_disk_hit` at Nine1Nine cut from **`28 / 30.1 ms`** to **`4 / 0.8 ms`** (`cold_compile=0 / load_miss=0`); RX 9070 1440p 1:1 max quality steady-state: `city_1209` **`62.8 fps`** (`15.92 ms`), `city_2148` **`61.0 fps`** (`16.41 ms`), `drive_real` **`57.0 fps`** (`17.55 ms`), with **`0`** frames `>33.3 ms` across all three routes.
+- **Round 8 Native KBM Fixes (Xbox Controller 100% Untouched)**:
+  - **Interactive Cutscene Hold `LMB`/`E` Unresponsive (`#12/#14`)**: `is_pause_menu_open` now queries native HUD pause/settings menu state instead of mistaking screen fades or active scripted scenes for the pause menu, while preserving normal `Esc` pause/resume;
+  - **Handheld Photo / Notebook Inspect `X`/`Y` Unresponsive (`#16`)**: Unblocked inspect-mode actions while keeping freeroam `X`/`Y`/`Q`/`E` free of menu bleed.
+- **Incremental Upgrade**:
+  - Users upgrading from `0.0.15` automatically skip Steps 1–7 (~280 GB assets, all 789 movies, shaders, and `doomsday.exe` relink) and only sync updated runtime DLLs. Existing users may optionally re-run Step 8 once from the launcher to immediately refresh their `pso_hot_seed` to all 3,224 keys (fresh installs get it automatically).
+- **Known Issues (Honest Status)**:
+  - At 2560×1440 1:1 max settings, **`drive_real` average (`17.55–17.57 ms`) and the 3-route 1% low ratio (`1.36×–1.48×`; candidate regression `1.405×–1.460×`) remain above target**;
+  - Not yet verified on physical **6-core / 12-thread CPUs** or **320 Hz + Adrenalin overlay** displays — awaiting player logs/feedback;
+  - Exact story mission checkpoints for **`#12/#14/#16`** await live player confirmation; remote **RTX 4060 Ti** test machine was unavailable during the `0.0.16` release window;
+  - Experimental 3/4-slot in-flight ring toggle **`GTA6_EXP_INFLIGHT_2` remains OFF by default**.
+
+### Previous Release Summary (`0.0.15`)
 
 - **Rounds 6 & 7 Native KBM Fixes (Xbox Controller 100% Untouched)**:
   - **Yacht Water-Cannon / Mixed-Aim Camera Rotation (`#4`)**: Fixed blocked background cameras stealing same-frame mouse deltas from active blended aim cameras, synced `ActionNode[6..11]` and stick fallbacks with zero double-rotation;
@@ -79,9 +99,9 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ---
 
-## System Requirements (as of `0.0.15`)
+## System Requirements (as of `0.0.16`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.15`** (`v0.0.15`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.16`** (`v0.0.16`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -97,7 +117,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ### 1. AMD GPUs (Currently Playable)
 
-- **Verified Hardware**: Complete 3D gameplay testing has been performed on an **AMD Radeon RX 9070 16 GB** at 2560×1440 native maximum quality (1:1 render scale, no upscaling, uncapped framerate): ~60–72 fps in opening/light scenes, **61.1–61.8 fps** (`16.17–16.37 ms/frame`, `0` frames `>33.3 ms`) in downtown open-world roaming, and **56.5 fps** (`17.71 ms/frame`, `1% low 23.32 ms`, `0` frames `>25 ms`) while driving; full `96,375/96,375` Step 8 PSO prewarm compilation has also been verified on RDNA2 hardware (`0x13C0`, exact `32.0.21045.35002` driver).
+- **Verified Hardware**: Complete 3D gameplay testing has been performed on an **AMD Radeon RX 9070 16 GB** at 2560×1440 native maximum quality (1:1 render scale, no upscaling, uncapped framerate): ~60–72 fps in opening/light scenes, **61.0–62.8 fps** (`15.92–16.41 ms/frame`, `0` frames `>33.3 ms`) in downtown open-world roaming, and **57.0 fps** (`17.55 ms/frame`, `1% low 23.92 ms`, `0` frames `>33.3 ms`) while driving; full `96,375/96,375` Step 8 PSO prewarm compilation has also been verified on RDNA2 hardware (`0x13C0`, exact `32.0.21045.35002` driver).
 - **Architecture & Driver Requirements**: Requires DXR 1.1, Mesh Shaders, D3D12 Enhanced Barriers, Shader Model 6.6, and a 1,000,000-descriptor View Heap (AMD Radeon RX 6000 / RX 7000 / RX 9000 Series; Adrenalin 23.2.1 minimum, latest stable release strongly recommended; `0.0.12–0.0.13` fix both AMD RX 6000 / RDNA2 Step 8 prewarm compiler crashes offline; RX 5000 and older lack DXR 1.1 and Mesh Shaders). **Other discrete AMD GPU models have not yet been individually benchmarked in 3D.**
 - **OS & Agility SDK**: Requires 64-bit Windows 10 2004 (19041)+ or Windows 11 (Win11 22H2+ recommended). The release package bundles Microsoft's official redistributable D3D12 Agility SDK (`d3d12/D3D12Core.dll` 1.621.0), loaded automatically whenever the driver supports D3D12 Enhanced Barriers.
 - **VRAM & 8 GB GPU Warning**:
@@ -119,7 +139,7 @@ This is the public repository for `doomsday` (a native Windows / D3D12 port of t
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15), including `doomsday-0.0.15.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16), including `doomsday-0.0.16.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -247,7 +267,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.12` (`seq=822`, [`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)) | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | Added generic self-verifying pure-read decision-DAG collapsing pass (`dag_collapse.rs`) and explicit waterfall-loop `getDimensions` uniformity preservation (`opt.rs::localize_heap_handles()`, fixing AMD RX 6000 / RDNA2 driver PBQP prewarm crashes offline). |
 | `doomsday-0.0.13` (`seq=831`, [`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Added pixel-shader non-entry-only `loadInput.f32` implicit-derivative sample coordinate guard (`opt.rs::guard_sunk_input_sample_coords()`, IEEE-754 bit-exact `fadd -0.0`), fixing AMD RDNA2 driver `32.0.21045.35002` Step 8 prewarm `amdxc64+0xcdef1c` null-dereference crashes offline. |
 | `doomsday-0.0.14` (`seq=836`, [`v0.0.14`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.14)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
-| **`doomsday-0.0.15`** (`seq=868`, [`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
+| `doomsday-0.0.15` (`seq=868`, [`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
+| **`doomsday-0.0.16`** (`seq=881`, [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
 
 ---
 

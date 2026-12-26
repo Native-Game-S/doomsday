@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.0.15`）**：可安装、可进入 3D 自由漫游、主线任务与驾驶；本版集中交付 **键鼠 R6+R7 全量修复**（洗游艇喷水枪等混合瞄准转视角 `#4`、第一章终局《游客陷阱》反抗 QTE `308` 与近战格挡/反击 `Space`/手持近战武器放行/推搡 `R`/缠斗转身 `Ctrl`、潜行近战抓取 `[LMB]` `#9-A`、查克武器店 `Q/E` 切页 `#10`、自行车/摩托键位解耦 `#5`）、**音频与字形 P0 修复**（根治 Opus 队列死锁导致的全局突然无声音 `#6/#9-B` 与手机「聊么」/HUD 动态中文乱码缺字 `#7`）、**Present 周期卡顿与鼠标快转 Mip 颠簸优化**（`#8` + 800°/s 快转 1% low `-12.5 ms`）、以及 **PSO 随包内置热集「干净首局即预热」收口**（`#1`，干净首局 RX 9070 进 3D 锚点前台加载归零、RTX 4060 Ti 全程前台 PSO 加载 `1,838 → 66.9 ms` 且 `>=20 ms` 尖刺归零）。1440p 1:1 最高画质无升采样实测：RX 9070 市中心 **`61.1–61.8 fps`** / 驾驶 **`56.5 fps`**（三路线 `>33.3 ms` 慢帧全归零），RTX 4060 Ti 16 GB 干净首局市区 **`25.8 fps`**（暖局 `25.3 fps`）。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11，同款 `32.0.21045.35002` 驱动第 8 步 `96,375/96,375` 全通）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
+> **当前状态（`0.0.16`）**：可安装、可进入 3D 自由漫游、主线任务与驾驶；本版集中交付 **BUG #13（P0）飙车进城 CPU 流送/纹理爆发治理**（后台流送解压与内存预清零在 3D 活跃期自适应并发避核、128 MiB 异步纹理暂存环+环回回收、32 GiB 机 RAM 压力误判修正）、**PSO 热集第 3 轮收口**（13 号单 10 个重型 PSO 与夜店点位 24 个漏键写进随包 3,224 键热种子，干净首局锚点后 `fg_disk_hit` 由 `28/30.1 ms` 降至 `4/0.8 ms`）、以及 **键鼠第 8 轮修复**（`#12/#14` 过场长按 `LMB/E` 无反应与 `#16` 手持照片/笔记本检视 `X/Y` 无反应，Xbox 手柄 100% 透传）。1440p 1:1 最高画质无升采样实测：RX 9070 市中心 **`61.0–62.8 fps`** / 驾驶 **`57.0 fps`**（三路线 `>33.3 ms` 慢帧全归零）；RTX 4060 Ti 16 GB（`0.0.15` 实测，本版发版期间远程机不可达未追加复测）干净首局市区 **`25.8 fps`**（暖局 `25.3 fps`）。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11，同款 `32.0.21045.35002` 驱动第 8 步 `96,375/96,375` 全通）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
 >
 > **声明**：本项目与 Rockstar Games / Take-Two Interactive 无任何关联，**不包含任何游戏原始文件、受版权保护的游戏资产或密钥**；使用者必须自备合法拥有的 Xbox Series 原版文件（版本 `1.0.2.1`）。本仓库仅用于互操作性研究与自制移植开发。
 
@@ -22,9 +22,29 @@
 
 ---
 
-## 更新公告（`0.0.15`）
+## 更新公告（`0.0.16`）
 
-### doomsday 0.0.15 更新公告（键鼠 R6+R7、全局静音/手机字形 P0、PSO 干净首局热集与 Present/Mip 尾帧优化）
+### doomsday 0.0.16 更新公告（BUG #13 飙车进城 P0、PSO 热集第 3 轮与键鼠第 8 轮修复）
+
+- **BUG #13（P0）跟马提亚飙车进城掉帧/卡顿修复**：
+  - **后台流送与内存预清零不再抢核**：3D 活跃期将后台流送解压与内存预清零改为自适应并发并避开主渲染核心，避免高速进城流送高峰挤占渲染与音频线程；
+  - **单帧纹理爆发改 128 MiB 异步暂存环 + 环回回收**：消除大批量纹理加载时的同步回退拷贝与池未命中阻塞（实测 `fb_tot=0 / pool_miss=0`）；
+  - **32 GiB 机 RAM 压力误判修正**：修正 32 GiB 物理内存机器在可用内存充裕时误触发内存压力阈值导致的抖动。
+- **PSO 热集第 3 轮收口（随包内置 3,224 键，零画质/光追降级）**：
+  - 将 13 号单飙车进城新增的 10 个重型 PSO 与夜店点位（Nine1Nine）24 个漏键写入随包内置热集表（`pso_hot_seed_w64_v6.bin` 共 `3,224` 键）；
+  - 干净首局实测：夜店点位锚点后 `fg_disk_hit` 由 **`28 次 / 30.1 ms`** 降至 **`4 次 / 0.8 ms`**（`cold_compile=0 / load_miss=0`）；RX 9070 1440p 1:1 最高画质无升采样稳态实测：`city_1209` **`62.8 fps`**（`15.92 ms`）、`city_2148` **`61.0 fps`**（`16.41 ms`）、`drive_real` **`57.0 fps`**（`17.55 ms`），三路线 `>33.3 ms` 慢帧全归零。
+- **键鼠第 8 轮修复（Xbox 手柄 100% 原样透传）**：
+  - **过场与交互场景长按 `LMB`/`E` 无反应（`#12/#14`）**：`is_pause_menu_open` 改由原生 HUD 管理器查询真实暂停菜单与设置菜单状态，不再将黑屏过渡或活跃脚本场景误判为暂停菜单，保留 `Esc` 正常开关暂停与恢复；
+  - **手持照片/笔记本检视 `X`/`Y` 无反应（`#16`）**：补齐物品检视界面核心动作放行，同时保持自由漫游下 `X`/`Y`/`Q`/`E` 零菜单串扰。
+- **极速增量升级说明**：
+  - 已完成 `0.0.15` 转译的用户升级后自动跳过约 280 GB 大文件、全部 789 条视频、着色器与主程序重链接（Steps 1–7），仅同步新版运行库即可启动；老用户可在启动器可选重跑一次第 8 步以立即同步全量 3,224 键内置 PSO 热种子（新装用户自动包含）。
+- **已知问题（诚实说明）**：
+  - 2560×1440 1:1 最高画质下，**`drive_real` 均帧（`17.55–17.57 ms`）与三路线 1% low 倍率（`1.36×–1.48×`，候选回归 `1.405×–1.460×`）仍高于目标线**；
+  - 尚未在 **6 核 12 线程物理机** 与 **320 Hz 高刷 + 驱动叠加层** 环境下实测，需依靠新日志等玩家实机反馈；
+  - 键鼠 **`#12/#14/#16` 原剧情点位** 待玩家实机复测确认；本版发版期间 **RTX 4060 Ti 远程机不可达**，未追加 `0.0.16` 实机复测；
+  - 实验性双在途帧 3/4 槽资源环开关 **`GTA6_EXP_INFLIGHT_2` 保持默认关闭**。
+
+### 历史版本摘要（`0.0.15`）
 
 - **键鼠 R6 + R7 专项修复（Xbox 手柄 100% 原样透传）**：
   - **洗游艇喷水枪等混合瞄准视角转动（`#4`）**：修复同帧背景相机抢吞活跃瞄准相机鼠标增量的问题，同步 `ActionNode[6..11]` 与摇杆兜底，确保 `RMB` 瞄准与混合相机可正常转动且零双倍旋转；
@@ -79,9 +99,9 @@
 
 ---
 
-## 配置要求（以 `0.0.15` 时点为准）
+## 配置要求（以 `0.0.16` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.15`**（tag `v0.0.15`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.16`**（tag `v0.0.16`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
@@ -97,7 +117,7 @@
 
 ### 1. AMD 显卡（当前可玩）
 
-- **实机验证型号**：目前在 **AMD Radeon RX 9070 16 GB** 上完成完整 3D 实机验证（2560×1440 最高画质、内部渲染比例 1:1、无升采样、不锁帧），开场与轻载场景约 60–72 fps，开放世界市中心漫游达 **61.1–61.8 fps**（`16.17–16.37 ms/帧`，`>33.3 ms = 0`）、驾驶达 **56.5 fps**（`17.71 ms/帧`，`1% low 23.32 ms`，`>25 ms = 0`）；并已在 RDNA2 架构硬件（`0x13C0`，同款 `32.0.21045.35002` 驱动）上验证第 8 步全量 `96,375/96,375` PSO 预热 0 崩溃通过。
+- **实机验证型号**：目前在 **AMD Radeon RX 9070 16 GB** 上完成完整 3D 实机验证（2560×1440 最高画质、内部渲染比例 1:1、无升采样、不锁帧），开场与轻载场景约 60–72 fps，开放世界市中心漫游达 **61.0–62.8 fps**（`15.92–16.41 ms/帧`，`>33.3 ms = 0`）、驾驶达 **57.0 fps**（`17.55 ms/帧`，`1% low 23.92 ms`，`>33.3 ms = 0`）；并已在 RDNA2 架构硬件（`0x13C0`，同款 `32.0.21045.35002` 驱动）上验证第 8 步全量 `96,375/96,375` PSO 预热 0 崩溃通过。
 - **硬件与驱动要求**：需支持 DXR 1.1、网格着色器（Mesh Shaders）、D3D12 增强屏障（Enhanced Barriers）、Shader Model 6.6 与百万级视图堆（对应 RX 6000 / RX 7000 / RX 9000 系列，驱动最低 Adrenalin 23.2.1，强烈推荐最新正式版；`0.0.12~0.0.13` 已离线根治 RX 6000 / RDNA2 第 8 步预热两类驱动编译器崩溃；RX 5000 及更早显卡不支持 DXR 1.1 与网格着色器）。**除 RX 9070 16 GB 外的其它 AMD 独显 3D 帧率尚未逐一实机测试。**
 - **系统与 Agility SDK**：要求 64 位 Windows 10 2004 (19041)+ 或 Windows 11（推荐 Win11 22H2+）。发布包已随带微软官方可再分发 D3D12 Agility SDK（`d3d12/D3D12Core.dll` 1.621.0），在驱动支持 D3D12 Enhanced Barriers 的环境下自动加载。
 - **显存要求与 8 GB 显存警示**：
@@ -119,7 +139,7 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)，含 `doomsday-0.0.15.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)，含 `doomsday-0.0.16.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
 2. 双击 `doomsday启动器.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
@@ -247,7 +267,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.12`（`seq=822`，[`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)） | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | 新增通用自验证纯读决策 DAG 塌缩 pass（`dag_collapse.rs`）与显式 waterfall 循环 `getDimensions` 句柄一致性保留（`opt.rs::localize_heap_handles()`，离线修复 AMD RX 6000 / RDNA2 驱动 PBQP 预热崩溃）。 |
 | `doomsday-0.0.13`（`seq=831`，[`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | 新增像素着色器非入口块隐式导数采样坐标守卫（`opt.rs::guard_sunk_input_sample_coords()`，严格 IEEE-754 逐比特恒等 `fadd -0.0`），离线根治 AMD RDNA2 驱动 `32.0.21045.35002` 第 8 步预热 `amdxc64+0xcdef1c` 空指针崩溃。 |
 | `doomsday-0.0.14`（`seq=836`，[`v0.0.14`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.14)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
-| **`doomsday-0.0.15`**（`seq=868`，[`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
+| `doomsday-0.0.15`（`seq=868`，[`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
+| **`doomsday-0.0.16`**（`seq=881`，[`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
 
 ---
 
